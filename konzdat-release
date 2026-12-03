@@ -46,11 +46,16 @@ rsync -az t520:~/src/samizdat/clanky/ clanky/
 
 # 4. Sync na živý web
 echo "[4/6] Publikace na živý web (/var/www/html/konzdat/)..."
-rsync -az issues/ /var/www/html/konzdat/
-rsync -az clanky/ /var/www/html/konzdat/clanky/
+rsync -rz --no-p --no-g --chmod=Dg+rws,Fg+rw issues/ /var/www/html/konzdat/
+rsync -rz --no-p --no-g --chmod=Dg+rws,Fg+rw clanky/ /var/www/html/konzdat/clanky/
+rsync -rz --no-p --no-g --chmod=Dg+rws,Fg+rw lib/ /var/www/html/konzdat/lib/
+rsync -rz --no-p --no-g --chmod=Dg+rws,Fg+rw assets/ /var/www/html/konzdat/assets/
 if [ -f "$ISSUE_DIR/index.html" ]; then
-    cp -a "$ISSUE_DIR/index.html" /var/www/html/konzdat/index.html
+    cp -f "$ISSUE_DIR/index.html" /var/www/html/konzdat/index.html
 fi
+chgrp -R www-data /var/www/html/konzdat/clanky /var/www/html/konzdat/issues /var/www/html/konzdat/Log_26_* /var/www/html/konzdat/lib 2>/dev/null || true
+chmod -R g+rwX /var/www/html/konzdat/clanky /var/www/html/konzdat/issues /var/www/html/konzdat/Log_26_* /var/www/html/konzdat/lib 2>/dev/null || true
+find /var/www/html/konzdat/clanky /var/www/html/konzdat/issues /var/www/html/konzdat/Log_26_* /var/www/html/konzdat/lib -type d -exec chmod g+s {} + 2>/dev/null || true
 
 HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" https://xn--peek-h6a.com/konzdat/ || echo "ERR")
 echo "  [+] HTTP Status: $HTTP_CODE (https://pešek.com/konzdat/)"
