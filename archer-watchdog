@@ -7,7 +7,7 @@ COOLDOWN = 600
 
 def check_wan():
     try:
-        subprocess.check_call(["ping", "-c", "1", "-W", "2", "1.1.1.1"])
+        subprocess.check_call(["ping", "-c", "1", "-W", "2", "debian.org"])
         return True
     except:
         return False
