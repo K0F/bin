@@ -3,7 +3,7 @@
 # ~/bin/setup-sc-node — Fleet-Wide SuperCollider & Audio Provisioner
 # Ensures sclang, scsynth, sc3-plugins, DWGReverb, XYScope, NetProxy, scvim,
 # and PipeWire-JACK / ALSA-JACK routing work identically across all fleet nodes
-# (t520, bazina, boxC, phaser).
+# (t520, bazina, boxC, stika).
 # =============================================================================
 set -euo pipefail
 

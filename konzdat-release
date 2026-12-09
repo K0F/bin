@@ -3,7 +3,7 @@
 set -euo pipefail
 export PATH="$HOME/bin:$HOME/.local/bin:/usr/local/bin:/usr/bin:/bin"
 
-ISSUE="${1:-W$(date +%V)}"
+ISSUE="${1:-W$(date +%W)}"
 NODE=$(hostname -s)
 
 if [ "$NODE" != "boxC" ]; then
@@ -23,7 +23,7 @@ fi
 
 # 2. Generování článků a broadsheetu
 echo "[2/6] Generování článků a broadsheetu pro $ISSUE..."
-cd /home/kof/src/konzdat
+cd /mnt/ssd/src/konzdat
 python3 lib/build_articles_18_to_21.py
 python3 lib/rebuild_all_clanky.py
 python3 lib/rebuild_issue_fast.py "$ISSUE"
@@ -35,7 +35,7 @@ rsync -az --exclude '*.pdf' clanky/ t520:~/src/samizdat/clanky/
 
 # Resolve issue directory name on t520
 ISSUE_DIR="issues/$ISSUE"
-if [ ! -d "/home/kof/src/konzdat/$ISSUE_DIR" ]; then
+if [ ! -d "/mnt/ssd/src/konzdat/$ISSUE_DIR" ]; then
     ISSUE_DIR="issues/Log_26_$ISSUE"
 fi
 

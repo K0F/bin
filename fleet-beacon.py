@@ -24,7 +24,7 @@ TARGETS = [
     "192.168.1.105",  # t520 (WiFi)
     "192.168.1.104",  # bazina (Debian 13)
     "192.168.1.101",  # boxC (RPi storage)
-    "192.168.1.25",   # phaser (Chromebook Debian 13)
+    "192.168.1.25",   # stika (Chromebook Debian 13)
     "192.168.1.100",  # phone (Android)
     "10.39.9.255",    # WireGuard VPN Broadcast
     "10.39.9.1",      # boxC VPN
@@ -148,8 +148,8 @@ def main():
         alert = ""
         if hostname == "boxC" and mount == "/mnt/kof17" and disk_free < 3.0:
             alert = f"kof17 CRITICAL: {disk_free}G free"
-        elif hostname in ("phaser", "penguin", "crostini") and disk_free < 1.0:
-            alert = f"phaser LOW DISK: {disk_free}G free"
+        elif hostname in ("stika", "penguin", "crostini") and disk_free < 1.0:
+            alert = f"stika LOW DISK: {disk_free}G free"
         elif bat_pct >= 0 and bat_pct <= 15:
             alert = f"{hostname} BATTERY CRITICAL: {bat_pct}%"
 

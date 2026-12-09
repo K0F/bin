@@ -23,11 +23,11 @@ detect_host() {
     if ping -c 1 -W 1 192.168.1.103 >/dev/null 2>&1; then
         echo "t520"
     elif ping -c 1 -W 1 192.168.1.105 >/dev/null 2>&1; then
-        echo "t520"
+        echo "t520-wifi"
     elif ping -c 1 -W 1 10.39.10.3 >/dev/null 2>&1; then
         echo "t520-wg"
     else
-        echo "t520"
+        echo ""
     fi
 }
 
@@ -55,6 +55,10 @@ is_tunnel_alive() {
 start_tunnel() {
     local host
     host=$(detect_host)
+    if [ -z "$host" ]; then
+        echo "[-] Error: t520 is unreachable on Ethernet, Wi-Fi, and WireGuard." >&2
+        return 1
+    fi
 
     # Sync xauth cookie first
     sync_cookie "$host"
@@ -118,9 +122,13 @@ set_target_self() {
 # Daemon loop for systemd service
 run_daemon() {
     local host
-    host=$(detect_host)
-    echo "[*] Starting x11-to-t520 tunnel supervisor using $host..."
+    echo "[*] Starting x11-to-t520 tunnel supervisor..."
     while true; do
+        host=$(detect_host)
+        if [ -z "$host" ]; then
+            sleep 20
+            continue
+        fi
         sync_cookie "$host"
         rm -f "$SOCKET_PATH"
         ssh -N -T -o ExitOnForwardFailure=yes \
@@ -128,8 +136,7 @@ run_daemon() {
             -o ServerAliveCountMax=3 \
             -L "$SOCKET_PATH:/tmp/.X11-unix/X0" \
             "$host" || true
-        sleep 2
-        host=$(detect_host)
+        sleep 10
     done
 }
 

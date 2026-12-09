@@ -1,23 +1,23 @@
 #!/usr/bin/env bash
-# provision-phaser: Onboard or update phaser (Debian 13 Chromebook) once powered on and reachable
+# provision-stika: Onboard or update stika (Debian 13 Chromebook) once powered on and reachable
 set -euo pipefail
 
-PHASER_IP="${1:-192.168.1.25}"
+STIKA_IP="${1:-192.168.1.25}"
 
-echo "[provision-phaser] Checking connectivity to phaser ($PHASER_IP)..."
-if ! ping -c 1 -W 2 "$PHASER_IP" &>/dev/null; then
-    echo "[provision-phaser] Error: phaser ($PHASER_IP) is currently offline / unreachable."
+echo "[provision-stika] Checking connectivity to stika ($STIKA_IP)..."
+if ! ping -c 1 -W 2 "$STIKA_IP" &>/dev/null; then
+    echo "[provision-stika] Error: stika ($STIKA_IP) is currently offline / unreachable."
     exit 1
 fi
 
-echo "[provision-phaser] Updating ~/bin, identity, and SuperCollider on phaser..."
-ssh -o ConnectTimeout=5 "kof@$PHASER_IP" '
+echo "[provision-stika] Updating ~/bin, identity, and SuperCollider on stika..."
+ssh -o ConnectTimeout=5 "kof@$STIKA_IP" '
 git -C ~/bin pull origin main
 sudo bash -c "cat << CONF > /etc/fleet_id
 # Fleet Node Identification
-FLEET_NODE=\"phaser\"
+FLEET_NODE=\"stika\"
 FLEET_ARCH=\"x86_64\"
-FLEET_SIGN=\"[phaser:x86_64]\"
+FLEET_SIGN=\"[stika:x86_64]\"
 CONF
 chmod 644 /etc/fleet_id"
 
@@ -28,4 +28,4 @@ grep -q "bin-env" ~/.zshrc 2>/dev/null || echo "[ -f \"\$HOME/bin/bin-env\" ] &&
 ~/bin/fleet-id
 ~/bin/setup-sc-node
 '
-echo "[provision-phaser] Complete."
+echo "[provision-stika] Complete."

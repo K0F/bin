@@ -9,13 +9,15 @@ CANDIDATE_SERVERS=(
     "192.168.1.103:24800" # t520 Ethernet (enp0s25)
     "192.168.1.105:24800" # t520 WiFi (wlp3s0)
     "10.39.10.3:24800"    # t520 WireGuard/VPN (tun0)
+    "10.39.9.100:24800"   # t520 WireGuard (wg0)
+    "t520:24800"          # /etc/hosts fallback
 )
 
 find_active_server() {
     for target in "${CANDIDATE_SERVERS[@]}"; do
         local host="${target%%:*}"
         local port="${target##*:}"
-        if (echo > /dev/tcp/"$host"/"$port") >/dev/null 2>&1; then
+        if timeout 1 bash -c "echo > /dev/tcp/$host/$port" >/dev/null 2>&1; then
             echo "$target"
             return 0
         fi
@@ -23,47 +25,57 @@ find_active_server() {
     return 1
 }
 
-# Ensure DISPLAY is always the local physical display (:0) for KVM client,
-# protecting against SSH tunnels or x11-to-t520 setting DISPLAY=:10.
-if [ -z "${DISPLAY:-}" ] || [ "$DISPLAY" = ":10" ] || [ "$DISPLAY" = "localhost:10.0" ] || [ "$DISPLAY" = "localhost:10" ]; then
-    export DISPLAY=":0"
-fi
+# Always force local physical X11 display (:0) and Xauthority for KVM client,
+# protecting against SSH X11 forwarding (DISPLAY=:10) or missing env at boot.
+export DISPLAY=":0"
+export XAUTHORITY="${XAUTHORITY:-$HOME/.Xauthority}"
 
-# Locate synergyc / barrierc / deskflow-client binary across standard paths
-SYNERGYC="$(command -v synergyc 2>/dev/null || command -v barrierc 2>/dev/null || command -v deskflow-client 2>/dev/null || true)"
-if [ -z "$SYNERGYC" ]; then
-    for candidate in \
-        "/usr/local/bin/synergyc" "/usr/bin/synergyc" "$HOME/.local/bin/synergyc" \
-        "/usr/local/bin/barrierc" "/usr/bin/barrierc" \
-        "/usr/local/bin/deskflow-client" "/usr/bin/deskflow-client"; do
-        if [ -x "$candidate" ]; then
-            SYNERGYC="$candidate"
-            break
-        fi
-    done
-fi
+# Locate synergyc / barrierc / input-leapc / deskflow-client binary
+SYNERGYC=""
+for candidate in \
+    "/usr/local/bin/synergyc" "/usr/bin/barrierc" "/usr/bin/input-leapc" \
+    "/usr/bin/synergyc" "$HOME/.local/bin/synergyc" \
+    "/usr/local/bin/deskflow-client" "/usr/bin/deskflow-client"; do
+    if [ -x "$candidate" ]; then
+        SYNERGYC="$candidate"
+        break
+    fi
+done
 
 if [ -z "$SYNERGYC" ]; then
-    echo "[synergy-connect] Error: Neither synergyc, barrierc, nor deskflow-client found in PATH or standard locations." >&2
-    echo "[synergy-connect] Please install barrier or deskflow: 'sudo apt install barrier' or 'sudo apt install deskflow'" >&2
+    echo "[synergy-connect] Error: Neither synergyc, barrierc, input-leapc, nor deskflow-client found." >&2
     exit 1
 fi
 
-# Determine crypto flag based on synergyc build (note: synergyc --help exits with code 3)
-CRYPTO_FLAG=""
-if ("$SYNERGYC" --help 2>&1 || true) | grep -q -- '--disable-crypto'; then
-    CRYPTO_FLAG="--disable-crypto"
+# Determine supported flags (note: synergyc/barrierc --help exits with non-zero code)
+HELP_OUT="$("$SYNERGYC" --help 2>&1 || true)"
+EXTRA_FLAGS=()
+if printf '%s' "$HELP_OUT" | grep -q -- '--disable-crypto'; then
+    EXTRA_FLAGS+=("--disable-crypto")
+fi
+if printf '%s' "$HELP_OUT" | grep -q -- '--no-restart'; then
+    EXTRA_FLAGS+=("--no-restart")
 fi
 
-echo "[synergy-connect] Starting dynamic Synergy client for '$CLIENT_NAME' using $SYNERGYC..."
+echo "[synergy-connect] Starting dynamic Synergy client for '$CLIENT_NAME' on DISPLAY=$DISPLAY using $SYNERGYC..."
 
 while true; do
+    # Wait until local X11 session (:0) is authorized (avoids 60s stall on LightDM greeter)
+    if command -v xdpyinfo >/dev/null 2>&1; then
+        if ! xdpyinfo -display "$DISPLAY" >/dev/null 2>&1; then
+            echo "[synergy-connect] Waiting for local X11 display $DISPLAY authorization..."
+            sleep 2
+            continue
+        fi
+    fi
+
     if ACTIVE_SERVER=$(find_active_server); then
-        echo "[synergy-connect] Found active server at $ACTIVE_SERVER. Connecting..."
-        "$SYNERGYC" -f $CRYPTO_FLAG --name "$CLIENT_NAME" "$ACTIVE_SERVER" || true
-        echo "[synergy-connect] Synergy client exited or disconnected. Probing again in 2s..."
+        echo "[synergy-connect] Found active server at $ACTIVE_SERVER. Connecting as '$CLIENT_NAME'..."
+        "$SYNERGYC" -f "${EXTRA_FLAGS[@]}" --display "$DISPLAY" --name "$CLIENT_NAME" "$ACTIVE_SERVER" || true
+        echo "[synergy-connect] Synergy client disconnected. Re-probing in 2s..."
     else
         echo "[synergy-connect] No reachable t520 server on Ethernet/WiFi/VPN. Retrying in 3s..."
+        sleep 1
     fi
     sleep 2
 done

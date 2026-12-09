@@ -1,5 +1,5 @@
 #!/bin/bash
-# abc-update — Polní updater a diagnostika pro divadelní instalaci 1938ABC (phaser / t520)
+# abc-update — Polní updater a diagnostika pro divadelní instalaci 1938ABC (stika / t520)
 # Symlink: divadlo-update
 
 set -euo pipefail
@@ -35,7 +35,7 @@ detect_boxa_target() {
             return 0
         fi
     done
-    if ssh -o BatchMode=yes -o ConnectTimeout=3 pesek.com "ss -tln 2>/dev/null | grep -q ':2224 '" 2>/dev/null; then
+    if ssh -o BatchMode=yes -o ConnectTimeout=3 home "ss -tln 2>/dev/null | grep -q ':2224 '" 2>/dev/null; then
         printf '%s\n' "boxa-tunnel"
         return 0
     fi
@@ -59,7 +59,7 @@ Použití:
 Výchozí pořadí cílů pro ssh/vnc/logs bez argumentu:
   1) 192.168.88.104 (divadelní WiFi cafe)
   2) 192.168.8.104  (domácí router HUAWEI)
-  3) boxa-tunnel    (reverzní SSH tunel přes pesek.com:2224)
+  3) boxa-tunnel    (reverzní SSH tunel přes home:2224)
 EOF
 }
 
@@ -120,22 +120,22 @@ cmd_status() {
         fi
     done
 
-    if ssh -o BatchMode=yes -o ConnectTimeout=3 pesek.com "hostname" >/dev/null 2>&1; then
-        echo "pesek.com:  DOSTUPNÝ"
-        if ssh -o BatchMode=yes -o ConnectTimeout=3 pesek.com "ss -tln 2>/dev/null | grep -q ':2224 '" 2>/dev/null; then
+    if ssh -o BatchMode=yes -o ConnectTimeout=3 home "hostname" >/dev/null 2>&1; then
+        echo "home:       DOSTUPNÝ"
+        if ssh -o BatchMode=yes -o ConnectTimeout=3 home "ss -tln 2>/dev/null | grep -q ':2224 '" 2>/dev/null; then
             echo "Tunel 2224: AKTIVNÍ (boxa-tunnel připraven)"
         else
             echo "Tunel 2224: neaktivní"
         fi
     elif ssh -o BatchMode=yes -o ConnectTimeout=2 -p 2222 kof@192.168.1.101 "hostname" >/dev/null 2>&1; then
-        echo "pesek.com:  nedostupný z domácí LAN (bez hairpin NAT; boxC:2222 v LAN OK)"
+        echo "home:       nedostupný z domácí LAN (bez hairpin NAT; boxC:2222 v LAN OK)"
         if ssh -o BatchMode=yes -o ConnectTimeout=2 -p 2222 kof@192.168.1.101 "ss -tln 2>/dev/null | grep -q ':2224 '" 2>/dev/null; then
             echo "Tunel 2224: AKTIVNÍ na boxC"
         else
             echo "Tunel 2224: neaktivní"
         fi
     else
-        echo "pesek.com:  nedostupný"
+        echo "home:       nedostupný"
     fi
 
     echo ""

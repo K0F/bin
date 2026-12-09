@@ -1,10 +1,6 @@
-#!/bin/bash
-#echo "Kryštof Pešek" > /home/kof/.signature 
-#echo "https://k0f.github.io" >> /home/kof/.signature
-#echo "-----------------------------------------" >> /home/kof/.signature
-#echo Moon phase  : `/home/kof/bin/moonphase` >> /home/kof/.signature
-#echo Metric time: `/home/kof/bin/metriclock` >> /home/kof/.signature
-#echo Unix epoch  : `date +%s` >> /home/kof/.signature
+#!/usr/bin/env bash
+# Lightweight RAM-backed signature updater
+# Refreshes moonphase every 10 minutes and avoids unnecessary subshell forks
 
 SHM_SIG="/dev/shm/signature"
 if [ ! -L /home/kof/.signature ]; then
@@ -12,16 +8,28 @@ if [ ! -L /home/kof/.signature ]; then
   ln -s "$SHM_SIG" /home/kof/.signature
 fi
 
+CACHED_MOON=""
+LAST_MOON_TS=0
+
 while true; do
+  printf -v NOW_TS '%(%s)T' -1
+  if [ -z "$CACHED_MOON" ] || [ $(( NOW_TS - LAST_MOON_TS )) -ge 600 ]; then
+    CACHED_MOON="$(/home/kof/bin/moonphase 2>/dev/null)"
+    LAST_MOON_TS=$NOW_TS
+  fi
+
+  DH_LINE=""
+  if [ -x /home/kof/src/metricTime/dh ]; then
+    DH_LINE="$(/home/kof/src/metricTime/dh 2>/dev/null | sed -n '2p')"
+  fi
+
   {
-    echo "Kryštof Pešek"
-    #echo "https://k0f.github.io"
-    echo "-----------------------------------------"
-    echo "Moon phase  : $(/home/kof/bin/moonphase)"
-    #echo "Metric time : $(/home/kof/bin/metriclock)"
-    echo "Unix epoch  : $(date +%s)"
-    echo `/home/kof/src/metricTime/dh | tail -n 2 | head -n 1`
+    printf "Kryštof Pešek\n"
+    printf -- "-----------------------------------------\n"
+    printf "Moon phase  : %s\n" "$CACHED_MOON"
+    printf "Unix epoch  : %s\n" "$NOW_TS"
+    [ -n "$DH_LINE" ] && printf "%s\n" "$DH_LINE"
   } > "${SHM_SIG}.tmp" && mv -f "${SHM_SIG}.tmp" "$SHM_SIG"
 
-  sleep 1.2
+  sleep 60
 done

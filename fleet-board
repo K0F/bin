@@ -10,6 +10,7 @@ import argparse
 import fcntl
 import json
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -21,6 +22,7 @@ FALLBACK_PATH = os.path.expanduser("~/.local/share/fleet_board.json")
 LOCK_SUFFIX = ".lock"
 BEACON_PORT = 9850
 BEACON_TARGETS = ["<broadcast>", "10.0.0.255", "192.168.1.255", "10.39.9.255", "127.0.0.1"]
+LLAMA_HOST = os.environ.get("FLEET_LLAMA_SSH_HOST", "kof@192.168.1.104")
 
 NODE_ALIASES = {
     "permafrost": "bazina",
@@ -31,15 +33,34 @@ NODE_ALIASES = {
     "android": "android",
     "phone": "android",
     "termux": "android",
-    "phaser": "phaser",
-    "crostini": "phaser",
-    "penguin": "phaser",
+    "stika": "stika",
+    "crostini": "stika",
+    "penguin": "stika",
 }
 
 
+FLEET_NODES = ["t520", "bazina", "boxC", "stika", "android"]
+# Uzel bez /mnt/data (android/Termux) proxuje vše přes ssh na tento host.
+BOARD_REMOTE = os.environ.get("FLEET_BOARD_REMOTE", "boxC")
+
+
 def get_node():
+    env = os.environ.get("FLEET_NODE")
+    if env:
+        return norm_node(env)
+    if "com.termux" in os.environ.get("PREFIX", ""):
+        return "android"
     h = socket.gethostname().split(".")[0]
     return NODE_ALIASES.get(h, NODE_ALIASES.get(h.lower(), h))
+
+
+def parse_targets(target_node):
+    """'all' -> všechny uzly, 't520,bazina' -> seznam, jinak jeden cíl."""
+    raw = (target_node or "any").strip()
+    if raw.lower() in ("all", "@all", "*"):
+        return list(FLEET_NODES)
+    parts = [norm_node(x.strip().lstrip("@")) for x in raw.split(",") if x.strip()]
+    return parts or ["any"]
 
 
 def norm_node(name):
@@ -153,6 +174,50 @@ def op_status(limit_posts=10):
     }
 
 
+def teach_llama_async(entry):
+    """Trigger non-blocking distillation & reload of local llama-server on bazina."""
+    log_path = "/tmp/fleet-board-llama-sync.log"
+    log_f = None
+    try:
+        try:
+            log_f = open(log_path, "a", encoding="utf-8")
+            log_f.write(f"\n=== [{entry.get('ts', now_iso())}] board_learn #{entry.get('id')} ({entry.get('topic')}) ===\n")
+            log_f.flush()
+            out_fd = log_f
+        except Exception:
+            out_fd = subprocess.DEVNULL
+
+        if get_node() == "bazina":
+            distill_bin = os.path.expanduser("~/bin/qwen-distill-gemini")
+            if not os.path.exists(distill_bin):
+                return "skipped:missing_qwen_distill_gemini"
+            subprocess.Popen(
+                [distill_bin, "--on-learn"],
+                stdin=subprocess.DEVNULL,
+                stdout=out_fd,
+                stderr=out_fd,
+                start_new_session=True,
+            )
+            return "triggered_local"
+
+        subprocess.Popen(
+            ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", LLAMA_HOST, "~/bin/qwen-distill-gemini --on-learn"],
+            stdin=subprocess.DEVNULL,
+            stdout=out_fd,
+            stderr=out_fd,
+            start_new_session=True,
+        )
+        return "triggered_remote_bazina"
+    except Exception as e:
+        return f"skipped:{e}"
+    finally:
+        if log_f is not None:
+            try:
+                log_f.close()
+            except Exception:
+                pass
+
+
 def op_learn(topic, lesson, tags=""):
     path = resolve_board_path()
     node = get_node()
@@ -188,6 +253,7 @@ def op_learn(topic, lesson, tags=""):
     except Exception:
         pass
     broadcast_event("learn", f"{topic}: {lesson}")
+    entry["llama_sync"] = teach_llama_async(entry)
     return entry
 
 
@@ -222,30 +288,68 @@ def op_post(message, author=None):
 
 
 def op_add_task(title, target_node="any", payload="", created_by=None):
+    """Jeden cíl -> jeden úkol. 'all' nebo 'a,b,c' -> hromadný úkol:
+    každý uzel dostane vlastní kopii se společným 'group' (= id první kopie)."""
     path = resolve_board_path()
     node = get_node()
-    tgt = norm_node(target_node)
+    targets = parse_targets(target_node)
+    created = []
     with board_lock(path):
         data = load_board(path)
         touch_node(data, node)
-        tid = data["next_id"]
-        data["next_id"] = tid + 1
-        task = {
-            "id": tid,
-            "title": title,
-            "target_node": tgt,
-            "status": "todo",
-            "owner": None,
-            "payload": payload,
-            "result": "",
-            "created_by": created_by or f"agent@{node}",
-            "created_at": now_iso(),
-            "updated_at": now_iso(),
-        }
-        data["tasks"].append(task)
+        group = data["next_id"] if len(targets) > 1 else None
+        for tgt in targets:
+            tid = data["next_id"]
+            data["next_id"] = tid + 1
+            task = {
+                "id": tid,
+                "title": title,
+                "target_node": tgt,
+                "status": "todo",
+                "owner": None,
+                "payload": payload,
+                "result": "",
+                "created_by": created_by or f"agent@{node}",
+                "created_at": now_iso(),
+                "updated_at": now_iso(),
+            }
+            if group is not None:
+                task["group"] = group
+            data["tasks"].append(task)
+            created.append(task)
         save_board(path, data)
-    broadcast_event("task_add", f"#{tid} -> @{tgt}: {title}")
-    return task
+    if group is None:
+        t = created[0]
+        broadcast_event("task_add", f"#{t['id']} -> @{t['target_node']}: {title}")
+        return t
+    broadcast_event("task_add", f"group #{group} -> @{','.join(targets)}: {title}")
+    return {"group": group, "targets": targets, "tasks": created}
+
+
+def op_group(group_id):
+    """Souhrn hromadného úkolu: stav a výsledek po uzlech."""
+    path = resolve_board_path()
+    with board_lock(path):
+        data = load_board(path)
+    items = [t for t in data["tasks"] if t.get("group") == int(group_id)]
+    summary = {}
+    for t in items:
+        summary[t["status"]] = summary.get(t["status"], 0) + 1
+    return {"group": int(group_id), "summary": summary,
+            "tasks": [{k: t.get(k) for k in ("id", "target_node", "status", "owner", "result")} for t in items]}
+
+
+def op_inbox(node=None, lessons=10):
+    """Co má uzel udělat a co se flotila naučila: čekající úkoly pro uzel (+any) a poslední poznatky."""
+    path = resolve_board_path()
+    n = norm_node(node or get_node())
+    with board_lock(path):
+        data = load_board(path)
+        touch_node(data, n)
+        save_board(path, data)
+    mine = [t for t in data["tasks"] if t["status"] in ("todo", "in_progress")
+            and (t["target_node"] in (n, "any") or (t["status"] == "in_progress" and t.get("owner") == f"agent@{n}"))]
+    return {"self_node": n, "pending_tasks": mine, "recent_lessons": data.get("lessons", [])[-lessons:]}
 
 
 def op_claim_task(node=None, owner=None):
@@ -411,7 +515,7 @@ MCP_TOOLS = [
             "type": "object",
             "properties": {
                 "title": {"type": "string", "description": "Krátký popis úkolu."},
-                "target_node": {"type": "string", "enum": ["t520", "bazina", "boxC", "android", "phaser", "any"], "description": "Cílový uzel flotily."},
+                "target_node": {"type": "string", "enum": ["t520", "bazina", "boxC", "android", "stika", "any"], "description": "Cílový uzel flotily."},
                 "payload": {"type": "string", "description": "Volitelný detail, příkaz nebo kontext úkolu."}
             },
             "required": ["title"],
@@ -442,7 +546,7 @@ MCP_TOOLS = [
     },
     {
         "name": "board_learn",
-        "description": "Naučí celou flotilu nový poznatek (uloží do boardu, zrcadlí do /mnt/data/src/fleet_knowledge.md a vyšle UDP beacon).",
+        "description": "Naučí celou flotilu i lokální llama-server (Qwen3-8B na bazina:8080) nový poznatek (uloží do boardu, zrcadlí do /mnt/data/src/fleet_knowledge.md, vyšle UDP beacon a automaticky aktualizuje system prompt, FTS5 paměť a dataset lokální Llamy).",
         "inputSchema": {
             "type": "object",
             "properties": {
