@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # sync-techne: Centrální synchronizace konfigurací Techné (.agents, skills, AGENTS.md)
-# napříč flotilou (t520, bazina, boxC, phaser) přes boxC:repos/agents.git
+# napříč flotilou (t520, bazina, boxC, kapr) přes boxC:repos/agents.git
 set -euo pipefail
 exec 9>"/tmp/sync-techne-$(id -u).lock"; flock -w 30 9 || exit 0
 
@@ -57,7 +57,7 @@ git -C "${LOCAL_AGENTS_REPO}" push -u origin main >/dev/null 2>&1 || true
 #    vznikla odchlýplá AGENTS.md na boxC. Cíle proto bereme z ~/.ssh/config (aliasy)
 #    a sami sebe přeskakujeme přes hostname.
 THIS_HOST="$(hostname -s)"
-for node in bazina boxC t520 phaser; do
+for node in bazina boxC t520 kapr; do
     if [ "$node" = "$THIS_HOST" ] || { [ "$node" = "bazina" ] && [ "$THIS_HOST" = "permafrost" ]; } || { [ "$node" = "permafrost" ] && [ "$THIS_HOST" = "bazina" ]; }; then
         continue
     fi
@@ -83,3 +83,9 @@ for node in bazina boxC t520 phaser; do
         echo "[!] ${node}: vzdálený hostname nesedí (nebo nedostupné) — PŘESKOČENO, zkontroluj /etc/hosts"
     fi
 done
+
+# Every Fleet Sync also leaves a shared lesson / knowledge marker on fleet-board.
+if [ -x "${HOME}/bin/fleet-board" ]; then
+    FLEET_SYNC_LESSON="sync-techne / syncfleet synchronized shared agents, skills, context and Fleet Sync outputs across fleet; host=${THIS_HOST}; timestamp=$(date -Iseconds)"
+    "${HOME}/bin/fleet-board" learn "Fleet Sync" "$FLEET_SYNC_LESSON" --tags "sync-techne,syncfleet,fleet-sync,automatic" || true
+fi
