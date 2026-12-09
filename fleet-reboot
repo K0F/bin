@@ -1,0 +1,222 @@
+#!/usr/bin/env bash
+# fleet-reboot-bench — millisecond-precision fleet reboot timer & verifier
+# Usage:
+#   fleet-reboot-bench linux <ssh_host> <ip> <role> [pre_umount_local] [extra_remote_pre]
+#   fleet-reboot-bench stika <ip> <port>
+#   fleet-reboot-bench watch-t520 <t0_ms> <ip> <out_md>
+
+set -u
+
+now_ms() { date +%s%3N; }
+
+parse_sa_ms() {
+    # Parse systemd-analyze output into: kernel_ms userspace_ms total_ms raw
+    local sa="$1"
+    python3 - "$sa" <<'PY'
+import re, sys
+s = sys.argv[1]
+def to_ms(val):
+    if not val: return 0
+    total = 0.0
+    for num, unit in re.findall(r'([0-9.]+)\s*(min|ms|s)', val):
+        n = float(num)
+        if unit == 'min': total += n * 60000.0
+        elif unit == 's': total += n * 1000.0
+        elif unit == 'ms': total += n
+    return int(round(total))
+m_k = re.search(r'([0-9.a-z\s]+?)\s*\(kernel\)', s)
+m_u = re.search(r'([0-9.a-z\s]+?)\s*\(userspace\)', s)
+m_t = re.search(r'=\s*([0-9.a-z\s]+)', s)
+k = to_ms(m_k.group(1)) if m_k else 0
+u = to_ms(m_u.group(1)) if m_u else 0
+t = to_ms(m_t.group(1)) if m_t else (k + u)
+print(f"{k} {u} {t}")
+PY
+}
+
+wait_down() {
+    local ip="$1" port="${2:-22}" t0="$3" max_ms="${4:-120000}"
+    while true; do
+        if ! timeout 0.4 bash -c "</dev/tcp/$ip/$port" 2>/dev/null; then
+            echo $(( $(now_ms) - t0 ))
+            return 0
+        fi
+        if (( $(now_ms) - t0 > max_ms )); then
+            echo "-1"
+            return 1
+        fi
+        sleep 0.05
+    done
+}
+
+wait_ping() {
+    local ip="$1" t0="$2" max_ms="${3:-300000}"
+    # First ensure ping drops or wait brief grace after SSH down
+    sleep 1.0
+    while true; do
+        if ping -c 1 -W 1 "$ip" >/dev/null 2>&1; then
+            echo $(( $(now_ms) - t0 ))
+            return 0
+        fi
+        if (( $(now_ms) - t0 > max_ms )); then
+            echo "-1"
+            return 1
+        fi
+        sleep 0.05
+    done
+}
+
+wait_ssh() {
+    local host="$1" ip="$2" port="${3:-22}" t0="$4" max_ms="${5:-360000}"
+    while true; do
+        if timeout 0.5 bash -c "</dev/tcp/$ip/$port" 2>/dev/null; then
+            if ssh -o ConnectTimeout=2 -o BatchMode=yes "$host" "true" >/dev/null 2>&1; then
+                echo $(( $(now_ms) - t0 ))
+                return 0
+            fi
+        fi
+        if (( $(now_ms) - t0 > max_ms )); then
+            echo "-1"
+            return 1
+        fi
+        sleep 0.1
+    done
+}
+
+verify_services() {
+    local host="$1" role="$2"
+    case "$role" in
+        kapr)
+            ssh -o ConnectTimeout=3 "$host" "
+                zram=\$(zramctl --noheadings --output DISKSIZE /dev/zram0 2>/dev/null | xargs)
+                vpn=\$(ip -4 -o addr show tun0 2>/dev/null | awk '{print \$4}')
+                clip=\$(systemctl --user is-active clip-sanitizer.service 2>/dev/null || echo inactive)
+                mnt=\$(ls /mnt/data >/dev/null 2>&1 && echo OK || echo FAIL)
+                echo \"zram=\${zram:-none} vpn=\${vpn:-none} clip=\$clip sshfs=\$mnt\"
+            "
+            ;;
+        bazina)
+            # Wait up to 45s for Qwen3-8B llama-server :8080
+            local ok="down"
+            for _ in $(seq 1 45); do
+                if curl -sf --max-time 1 http://192.168.1.104:8080/health >/dev/null 2>&1; then
+                    ok="OK"
+                    break
+                fi
+                sleep 1
+            done
+            ssh -o ConnectTimeout=3 "$host" "
+                clip=\$(systemctl --user is-active clip-sanitizer.service 2>/dev/null || echo inactive)
+                syn=\$(systemctl --user is-active synergy-client.service 2>/dev/null || echo inactive)
+                nfs=\$(systemctl is-active nfs-server 2>/dev/null || echo inactive)
+                cups=\$(lpstat -p DCPJ4120DW >/dev/null 2>&1 && echo OK || echo FAIL)
+                echo \"qwen=$ok clip=\$clip synergy=\$syn nfs=\$nfs cups=\$cups\"
+            "
+            ;;
+        boxC)
+            local http="000"
+            for _ in $(seq 1 20); do
+                http=$(curl -sS --max-time 2 -o /dev/null -w '%{http_code}' https://xn--peek-h6a.com/konzdat/clanky/ 2>/dev/null || echo 000)
+                [ "$http" = "200" ] && break
+                sleep 0.5
+            done
+            ssh -o ConnectTimeout=3 "$host" "
+                clip=\$(systemctl --user is-active clip-sanitizer.service 2>/dev/null || echo inactive)
+                syn=\$(systemctl --user is-active synergy-client.service 2>/dev/null || echo inactive)
+                nfs=\$(systemctl is-active nfs-server 2>/dev/null || echo inactive)
+                echo \"konzdat_http=$http clip=\$clip synergy=\$syn nfs=\$nfs\"
+            "
+            ;;
+        t520)
+            local syn_port="down"
+            for _ in $(seq 1 30); do
+                if timeout 0.5 bash -c "</dev/tcp/192.168.1.103/24800" 2>/dev/null; then
+                    syn_port="OK"
+                    break
+                fi
+                sleep 0.5
+            done
+            ssh -o ConnectTimeout=3 "$host" "
+                clip=\$(systemctl --user is-active clip-sanitizer.service 2>/dev/null || echo inactive)
+                syn=\$(systemctl --user is-active synergy-server.service 2>/dev/null || echo inactive)
+                ptp=\$(systemctl is-active ptp4l.service 2>/dev/null || pgrep -x ptp4l >/dev/null && echo active || echo inactive)
+                echo \"synergy24800=$syn_port clip=\$clip synergy=\$syn ptp=\$ptp\"
+            "
+            ;;
+    esac
+}
+
+mode="${1:-}"
+case "$mode" in
+    linux)
+        host="$2"
+        ip="$3"
+        role="$4"
+        pre_remote="${5:-}"
+        t0=$(now_ms)
+        ssh -o ConnectTimeout=4 "$host" "$pre_remote sync; nohup sh -c 'sleep 0.1; sudo systemctl reboot' >/dev/null 2>&1 &" || true
+        t_down=$(wait_down "$ip" 22 "$t0" 120000)
+        t_ping=$(wait_ping "$ip" "$t0" 240000)
+        t_ssh=$(wait_ssh "$host" "$ip" 22 "$t0" 300000)
+        svc=$(verify_services "$host" "$role")
+        t_ready=$(( $(now_ms) - t0 ))
+        sa_raw=$(ssh -o ConnectTimeout=4 "$host" "systemd-analyze 2>/dev/null | head -n 1" || true)
+        read -r sa_k sa_u sa_t <<< "$(parse_sa_ms "$sa_raw")"
+        echo "RESULT|$host|t_down_ms=$t_down|t_ping_ms=$t_ping|t_ssh_ms=$t_ssh|t_ready_ms=$t_ready|sa_kernel_ms=$sa_k|sa_user_ms=$sa_u|sa_total_ms=$sa_t|svc=$svc"
+        ;;
+    stika)
+        ip="$2"
+        port="${3:-8022}"
+        # Graceful stop syncthing first
+        ssh -o ConnectTimeout=4 stika-termux "pkill -TERM syncthing 2>/dev/null || true; sleep 1" || true
+        if adb devices 2>/dev/null | awk 'NR>1 && $2=="device"{found=1} END{exit !found}'; then
+            t0=$(now_ms)
+            echo "STIKA_TRIGGER=adb_reboot T0=$t0"
+            adb reboot
+            t_down=$(wait_down "$ip" "$port" "$t0" 60000)
+        else
+            echo "STIKA_TRIGGER=manual_waiting_for_down"
+            while timeout 0.4 bash -c "</dev/tcp/$ip/$port" 2>/dev/null; do
+                sleep 0.05
+            done
+            t0=$(now_ms)
+            t_down=0
+            echo "STIKA_DOWN_DETECTED T0=$t0"
+        fi
+        t_ping=$(wait_ping "$ip" "$t0" 240000)
+        echo "STIKA_PING_UP_MS=$t_ping (waiting for PIN unlock + Termux:Boot SSH :$port)"
+        t_ssh=$(wait_ssh stika-termux "$ip" "$port" "$t0" 360000)
+        # Wait up to 20s for syncthing to come up
+        syn_ok="down"
+        for _ in $(seq 1 20); do
+            if ssh -o ConnectTimeout=3 stika-termux "pgrep -x syncthing >/dev/null" 2>/dev/null; then
+                syn_ok="OK"
+                break
+            fi
+            sleep 0.5
+        done
+        t_ready=$(( $(now_ms) - t0 ))
+        echo "RESULT|stika|t_down_ms=$t_down|t_ping_ms=$t_ping|t_ssh_ms=$t_ssh|t_ready_ms=$t_ready|sa_kernel_ms=N/A|sa_user_ms=N/A|sa_total_ms=N/A|svc=sshd=OK syncthing=$syn_ok"
+        ;;
+    watch-t520)
+        t0="$2"
+        ip="$3"
+        out_md="$4"
+        t_down=$(wait_down "$ip" 22 "$t0" 120000)
+        t_ping=$(wait_ping "$ip" "$t0" 240000)
+        t_ssh=$(wait_ssh t520 "$ip" 22 "$t0" 300000)
+        svc=$(verify_services t520 t520)
+        t_ready=$(( $(now_ms) - t0 ))
+        sa_raw=$(ssh -o ConnectTimeout=4 t520 "systemd-analyze 2>/dev/null | head -n 1" || true)
+        read -r sa_k sa_u sa_t <<< "$(parse_sa_ms "$sa_raw")"
+        line="| **t520** (\`.103\`) | \`${t_down} ms\` | \`${t_ping} ms\` | \`${t_ssh} ms\` | \`${t_ready} ms\` | \`${sa_t} ms\` (k:${sa_k} + u:${sa_u}) | ${svc} |"
+        echo "$line" >> "$out_md"
+        echo "" >> "$out_md"
+        echo "Dokončeno z boxC: $(date -Iseconds)" >> "$out_md"
+        echo "RESULT|t520|t_down_ms=$t_down|t_ping_ms=$t_ping|t_ssh_ms=$t_ssh|t_ready_ms=$t_ready|sa_kernel_ms=$sa_k|sa_user_ms=$sa_u|sa_total_ms=$sa_t|svc=$svc" >> "${out_md%.md}.log"
+        ;;
+    *)
+        echo "Usage: $0 {linux|stika|watch-t520} ..." >&2
+        exit 1
+        ;;
+esac
