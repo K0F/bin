@@ -8,8 +8,9 @@ CENTRAL_REPO="kof@boxC:/home/kof/repos/agents.git"
 LOCAL_AGENTS_REPO="${HOME}/.agents"
 SRC_AGENTS="${HOME}/src/.agents"
 GEMINI_CFG="${HOME}/.gemini/config"
+OPENBOX_CFG="${HOME}/.config/openbox"
 
-mkdir -p "${LOCAL_AGENTS_REPO}/src_agents" "${LOCAL_AGENTS_REPO}/skills" "${SRC_AGENTS}" "${GEMINI_CFG}"
+mkdir -p "${LOCAL_AGENTS_REPO}/src_agents" "${LOCAL_AGENTS_REPO}/skills" "${LOCAL_AGENTS_REPO}/openbox" "${SRC_AGENTS}" "${GEMINI_CFG}"
 
 # 1. Inicializace git repozitáře v ~/.agents pokud ještě není napojen na boxC:repos/agents.git
 if [ ! -d "${LOCAL_AGENTS_REPO}/.git" ]; then
@@ -40,6 +41,15 @@ rsync -au "${LOCAL_AGENTS_REPO}/skills/" "${GEMINI_CFG}/skills/"
 # že když měl ~/.agents/AGENTS.md MLADŠÍ mtime ale STARŠÍ obsah, přepsal se jím
 # novější ~/.gemini/config/AGENTS.md. Novější vyhrává i tady.
 [ -f "${LOCAL_AGENTS_REPO}/AGENTS.md" ] && cp -uf "${LOCAL_AGENTS_REPO}/AGENTS.md" "${GEMINI_CFG}/AGENTS.md"
+
+# 3b. Sloučení sdílených Openbox konfigurací (rc.xml, autostart, menu.xml; novější vyhrává)
+if [ -d "${OPENBOX_CFG}" ]; then
+    for obf in rc.xml autostart menu.xml; do
+        [ -f "${OPENBOX_CFG}/${obf}" ] && cp -uf "${OPENBOX_CFG}/${obf}" "${LOCAL_AGENTS_REPO}/openbox/${obf}"
+        [ -f "${LOCAL_AGENTS_REPO}/openbox/${obf}" ] && cp -uf "${LOCAL_AGENTS_REPO}/openbox/${obf}" "${OPENBOX_CFG}/${obf}"
+    done
+    [ -f "${OPENBOX_CFG}/autostart" ] && chmod +x "${OPENBOX_CFG}/autostart"
+fi
 
 # 4. Commit a push do centrálního repozitáře boxC:repos/agents.git
 git -C "${LOCAL_AGENTS_REPO}" add -A
@@ -77,6 +87,18 @@ for node in bazina boxC t520 kapr; do
             [ -f "${GEMINI_CFG}/GEMINI.md" ] && rsync -az "${GEMINI_CFG}/GEMINI.md" "kof@${node}:~/.agents/GEMINI.md" 2>/dev/null || true
             [ -f "${GEMINI_CFG}/master_context.md" ] && rsync -az "${GEMINI_CFG}/master_context.md" "kof@${node}:~/.gemini/config/master_context.md" 2>/dev/null || true
             [ -f "${GEMINI_CFG}/master_context.md" ] && rsync -az "${GEMINI_CFG}/master_context.md" "kof@${node}:~/.agents/master_context.md" 2>/dev/null || true
+            if [ -d "${LOCAL_AGENTS_REPO}/openbox" ] && ssh -o ConnectTimeout=2 -o BatchMode=yes "kof@${node}" "[ -d ~/.config/openbox ]" 2>/dev/null; then
+                OB_CHANGED=""
+                for obf in rc.xml autostart menu.xml; do
+                    if [ -f "${LOCAL_AGENTS_REPO}/openbox/${obf}" ]; then
+                        OUT_OB="$(rsync -azu --itemize-changes "${LOCAL_AGENTS_REPO}/openbox/${obf}" "kof@${node}:~/.config/openbox/${obf}" 2>/dev/null || true)"
+                        [ -n "$OUT_OB" ] && OB_CHANGED="${OB_CHANGED} ${obf}"
+                    fi
+                done
+                if [ -n "$OB_CHANGED" ]; then
+                    ssh -o ConnectTimeout=2 -o BatchMode=yes "kof@${node}" "chmod +x ~/.config/openbox/autostart 2>/dev/null || true; DISPLAY=:0 openbox --reconfigure 2>/dev/null || true" 2>/dev/null || true
+                fi
+            fi
             echo "[✓] Techné synchronizována -> ${node}"
         fi
     else
