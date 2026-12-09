@@ -1,0 +1,131 @@
+#!/usr/bin/env python3
+"""
+xerox-dither: Fleet CLI for the canonical Samizdat 1-bit Floyd-Steinberg Xerox pipeline.
+
+Presets:
+  pajzl  - max_dim=900, brightness=1.42, contrast=1.75, unsharp=(2,180,3), floyd
+  xerox  - max_dim=800, brightness=1.10, contrast=2.40, unsharp=(2,180,3), floyd
+"""
+
+import argparse
+import os
+import sys
+from PIL import Image, ImageEnhance, ImageOps, ImageFilter
+
+PRESETS = {
+    "pajzl": {
+        "max_dim": 900,
+        "brightness": 1.42,
+        "contrast": 1.75,
+        "radius": 2.0,
+        "percent": 180,
+        "threshold": 3,
+        "method": "floyd",
+    },
+    "xerox": {
+        "max_dim": 800,
+        "brightness": 1.10,
+        "contrast": 2.40,
+        "radius": 2.0,
+        "percent": 180,
+        "threshold": 3,
+        "method": "floyd",
+    },
+}
+
+
+def dither_xerox(
+    image_path,
+    output_path,
+    max_dim=900,
+    contrast=1.75,
+    brightness=1.42,
+    radius=2.0,
+    percent=180,
+    threshold=3,
+    method="floyd",
+):
+    if not os.path.exists(image_path):
+        raise FileNotFoundError(f"Source image not found: {image_path}")
+
+    img = Image.open(image_path)
+    try:
+        img = ImageOps.exif_transpose(img)
+    except Exception:
+        pass
+
+    img = img.convert("L")
+    if max_dim and max_dim > 0:
+        img.thumbnail((max_dim, max_dim), Image.Resampling.LANCZOS)
+
+    img = ImageEnhance.Brightness(img).enhance(brightness)
+    img = ImageEnhance.Contrast(img).enhance(contrast)
+
+    if percent > 0 and radius > 0:
+        img = img.filter(
+            ImageFilter.UnsharpMask(radius=radius, percent=percent, threshold=threshold)
+        )
+
+    if method == "floyd":
+        dithered = img.convert("1", dither=Image.Dither.FLOYDSTEINBERG)
+    else:
+        dithered = img.convert("1", dither=Image.Dither.NONE)
+
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)), exist_ok=True)
+    dithered.save(output_path, format="PNG")
+    return output_path
+
+
+def main():
+    p = argparse.ArgumentParser(
+        description="Canonical Samizdat 1-bit Floyd-Steinberg Xerox dither engine"
+    )
+    p.add_argument("input", help="Input image path")
+    p.add_argument("output", nargs="?", help="Output PNG path (default: <stem>_dither.png)")
+    p.add_argument(
+        "--preset",
+        choices=sorted(PRESETS.keys()),
+        default="pajzl",
+        help="Named preset (default: pajzl)",
+    )
+    p.add_argument("--dim", type=int, default=None, help="Max dimension in px (0 = keep original)")
+    p.add_argument("--brightness", type=float, default=None, help="Brightness factor")
+    p.add_argument("--contrast", type=float, default=None, help="Contrast factor")
+    p.add_argument("--radius", type=float, default=None, help="UnsharpMask radius")
+    p.add_argument("--percent", type=int, default=None, help="UnsharpMask percent")
+    p.add_argument("--threshold", type=int, default=None, help="UnsharpMask threshold")
+    p.add_argument("--method", choices=["floyd", "none"], default=None, help="Dither method")
+    args = p.parse_args()
+
+    cfg = dict(PRESETS[args.preset])
+    if args.dim is not None:
+        cfg["max_dim"] = args.dim
+    if args.brightness is not None:
+        cfg["brightness"] = args.brightness
+    if args.contrast is not None:
+        cfg["contrast"] = args.contrast
+    if args.radius is not None:
+        cfg["radius"] = args.radius
+    if args.percent is not None:
+        cfg["percent"] = args.percent
+    if args.threshold is not None:
+        cfg["threshold"] = args.threshold
+    if args.method is not None:
+        cfg["method"] = args.method
+
+    out = args.output
+    if not out:
+        stem, _ = os.path.splitext(args.input)
+        out = f"{stem}_dither.png"
+
+    dither_xerox(args.input, out, **cfg)
+    print(
+        f"Xerox plate saved: {out} "
+        f"[preset={args.preset} dim={cfg['max_dim']} bright={cfg['brightness']} "
+        f"contrast={cfg['contrast']} usm=({cfg['radius']},{cfg['percent']},{cfg['threshold']}) "
+        f"method={cfg['method']}]"
+    )
+
+
+if __name__ == "__main__":
+    main()
