@@ -10,7 +10,7 @@ SRC_AGENTS="${HOME}/src/.agents"
 GEMINI_CFG="${HOME}/.gemini/config"
 OPENBOX_CFG="${HOME}/.config/openbox"
 
-mkdir -p "${LOCAL_AGENTS_REPO}/src_agents" "${LOCAL_AGENTS_REPO}/skills" "${LOCAL_AGENTS_REPO}/openbox" "${SRC_AGENTS}" "${GEMINI_CFG}"
+mkdir -p "${LOCAL_AGENTS_REPO}/src_agents" "${LOCAL_AGENTS_REPO}/skills" "${LOCAL_AGENTS_REPO}/openbox" "${LOCAL_AGENTS_REPO}/dotfiles" "${SRC_AGENTS}" "${GEMINI_CFG}"
 
 # 1. Inicializace git repozitáře v ~/.agents pokud ještě není napojen na boxC:repos/agents.git
 if [ ! -d "${LOCAL_AGENTS_REPO}/.git" ]; then
@@ -50,6 +50,14 @@ if [ -d "${OPENBOX_CFG}" ]; then
     done
     [ -f "${OPENBOX_CFG}/autostart" ] && chmod +x "${OPENBOX_CFG}/autostart"
 fi
+
+# 3c. Sloučení sdílených dotfiles (.tmux.conf, .Xresources; novější vyhrává + zrcadlo do ~/src/configs/)
+mkdir -p "${HOME}/src/configs"
+for df in .tmux.conf .Xresources; do
+    [ -f "${HOME}/${df}" ] && cp -uf "${HOME}/${df}" "${LOCAL_AGENTS_REPO}/dotfiles/${df}"
+    [ -f "${LOCAL_AGENTS_REPO}/dotfiles/${df}" ] && cp -uf "${LOCAL_AGENTS_REPO}/dotfiles/${df}" "${HOME}/${df}"
+    [ -f "${LOCAL_AGENTS_REPO}/dotfiles/${df}" ] && cp -uf "${LOCAL_AGENTS_REPO}/dotfiles/${df}" "${HOME}/src/configs/${df#.}"
+done
 
 # 4. Commit a push do centrálního repozitáře boxC:repos/agents.git
 git -C "${LOCAL_AGENTS_REPO}" add -A
@@ -97,6 +105,18 @@ for node in bazina boxC t520 kapr; do
                 done
                 if [ -n "$OB_CHANGED" ]; then
                     ssh -o ConnectTimeout=2 -o BatchMode=yes "kof@${node}" "chmod +x ~/.config/openbox/autostart 2>/dev/null || true; DISPLAY=:0 openbox --reconfigure 2>/dev/null || true" 2>/dev/null || true
+                fi
+            fi
+            if [ -d "${LOCAL_AGENTS_REPO}/dotfiles" ]; then
+                DF_CHANGED=""
+                for df in .tmux.conf .Xresources; do
+                    if [ -f "${LOCAL_AGENTS_REPO}/dotfiles/${df}" ]; then
+                        OUT_DF="$(rsync -azu --itemize-changes "${LOCAL_AGENTS_REPO}/dotfiles/${df}" "kof@${node}:~/${df}" 2>/dev/null || true)"
+                        [ -n "$OUT_DF" ] && DF_CHANGED="${DF_CHANGED} ${df}"
+                    fi
+                done
+                if [ -n "$DF_CHANGED" ]; then
+                    ssh -o ConnectTimeout=2 -o BatchMode=yes "kof@${node}" "mkdir -p ~/src/configs; cp -f ~/.tmux.conf ~/src/configs/tmux.conf 2>/dev/null || true; cp -f ~/.Xresources ~/src/configs/Xresources 2>/dev/null || true; DISPLAY=:0 xrdb -merge ~/.Xresources 2>/dev/null || true; tmux source-file ~/.tmux.conf 2>/dev/null || true" 2>/dev/null || true
                 fi
             fi
             echo "[✓] Techné synchronizována -> ${node}"
