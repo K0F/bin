@@ -44,6 +44,13 @@ cmd_done() {
     echo "- [$time_now] $text" >> "$JOURNAL_FILE"
     echo "Logged to journal: [$time_now] $text"
 
+    # Rebuild static HTML catalog (/mnt/ssd/src/html/index.html)
+    if command -v timeout >/dev/null 2>&1; then
+        timeout 2 sh -c 'test -x /mnt/ssd/src/html/build.sh && DNES_JOURNAL="$1" /mnt/ssd/src/html/build.sh' _ "$JOURNAL_FILE" >/dev/null 2>&1 || true
+    elif [ -x /mnt/ssd/src/html/build.sh ]; then
+        DNES_JOURNAL="$JOURNAL_FILE" /mnt/ssd/src/html/build.sh >/dev/null 2>&1 || true
+    fi
+
     # Git checkpoint to trigger post-commit hook for Konzdat update
     (
         cd "$PLAN_DIR"
