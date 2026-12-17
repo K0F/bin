@@ -5,6 +5,9 @@ set -euo pipefail
 PLAN_DIR="$HOME/src/dnes"
 PLAN_FILE="$PLAN_DIR/plan.md"
 JOURNAL_FILE="$PLAN_DIR/journal.md"
+HTML_DIR="${DNES_HTML_DIR:-/mnt/ssd/src/html}"
+HTML_BUILD="$HTML_DIR/build.sh"
+HTML_PEREX="$HTML_DIR/perex.sh"
 LOCK_FILE="/tmp/dnes-sync.lock"
 LOG_DIR="$HOME/.local/state/dnes"
 mkdir -p "$LOG_DIR"
@@ -44,11 +47,22 @@ cmd_done() {
     echo "- [$time_now] $text" >> "$JOURNAL_FILE"
     echo "Logged to journal: [$time_now] $text"
 
-    # Rebuild static HTML catalog (/mnt/ssd/src/html/index.html)
-    if command -v timeout >/dev/null 2>&1; then
-        timeout 2 sh -c 'test -x /mnt/ssd/src/html/build.sh && DNES_JOURNAL="$1" /mnt/ssd/src/html/build.sh' _ "$JOURNAL_FILE" >/dev/null 2>&1 || true
-    elif [ -x /mnt/ssd/src/html/build.sh ]; then
-        DNES_JOURNAL="$JOURNAL_FILE" /mnt/ssd/src/html/build.sh >/dev/null 2>&1 || true
+    # Rebuild static HTML catalog (/mnt/ssd/src/html/index.html) + async Qwen perex refresh on bazina
+    if [ -x "$HTML_BUILD" ]; then
+        if command -v timeout >/dev/null 2>&1; then
+            timeout 2 env DNES_JOURNAL="$JOURNAL_FILE" DNES_PEREX_MODE=cached "$HTML_BUILD" >/dev/null 2>&1 || true
+        else
+            DNES_JOURNAL="$JOURNAL_FILE" DNES_PEREX_MODE=cached "$HTML_BUILD" >/dev/null 2>&1 || true
+        fi
+        (
+            DNES_JOURNAL="$JOURNAL_FILE" DNES_PEREX_MODE=auto "$HTML_BUILD" >/dev/null 2>&1 || true
+        ) </dev/null >/dev/null 2>&1 &
+    else
+        (
+            ssh -o ConnectTimeout=3 -o BatchMode=yes bazina \
+                "test -x /mnt/ssd/src/html/build.sh && DNES_JOURNAL=\"\$HOME/src/dnes/journal.md\" /mnt/ssd/src/html/build.sh" \
+                >/dev/null 2>&1 || true
+        ) </dev/null >/dev/null 2>&1 &
     fi
 
     # Git checkpoint to trigger post-commit hook for Konzdat update
@@ -101,6 +115,59 @@ cmd_cron() {
     echo "$(date '+%Y-%m-%d %H:%M:%S') - Nightly archive finished successfully."
 }
 
+cmd_perex() {
+    local args=("$@")
+    if [ -x "$HTML_PEREX" ]; then
+        DNES_JOURNAL="$JOURNAL_FILE" "$HTML_PEREX" "${args[@]}" --stdout
+    else
+        ssh -o ConnectTimeout=4 -o BatchMode=yes bazina \
+            "DNES_JOURNAL=\"\$HOME/src/dnes/journal.md\" /mnt/ssd/src/html/perex.sh $(printf '%q ' "${args[@]}") --stdout"
+    fi
+}
+
+cmd_update() {
+    local days="7"
+    local force=0
+    local offline=0
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --force|-f)   force=1 ;;
+            --offline|-o) offline=1 ;;
+            all|[0-9]*)   days="$arg" ;;
+            *)
+                echo "Usage: dnes update [days|all] [--force] [--offline]" >&2
+                exit 1
+                ;;
+        esac
+    done
+
+    if [ -x "$HTML_BUILD" ]; then
+        DNES_JOURNAL="$JOURNAL_FILE" \
+        DNES_PEREX_MODE=sync \
+        DNES_PEREX_FORCE="$force" \
+        DNES_PEREX_OFFLINE="$offline" \
+        "$HTML_BUILD" "$days"
+        if [ -r "$HTML_DIR/perex.txt" ]; then
+            local src_tag
+            src_tag=$(awk -F= '$1=="source"{print $2}' "$HTML_DIR/perex.meta" 2>/dev/null || echo "souhrn")
+            echo ""
+            echo "Perex ($src_tag):"
+            cat "$HTML_DIR/perex.txt"
+        fi
+    else
+        ssh -o ConnectTimeout=4 -o BatchMode=yes bazina \
+            "DNES_JOURNAL=\"\$HOME/src/dnes/journal.md\" DNES_PEREX_MODE=sync DNES_PEREX_FORCE=$force DNES_PEREX_OFFLINE=$offline /mnt/ssd/src/html/build.sh $(printf '%q' "$days") && echo '' && echo \"Perex (\$(awk -F= '\$1==\"source\"{print \$2}' /mnt/ssd/src/html/perex.meta 2>/dev/null || echo souhrn)):\" && cat /mnt/ssd/src/html/perex.txt"
+    fi
+
+    # Trigger Syncthing rescan so peers have the latest journal state
+    local api_key
+    api_key=$(grep -oPm1 "(?<=<apikey>)[^<]+" "$HOME/.config/syncthing/config.xml" 2>/dev/null || true)
+    if [ -n "$api_key" ]; then
+        curl -s -f -X POST -H "X-API-Key: $api_key" "http://127.0.0.1:8384/rest/db/scan?folder=dnes" >/dev/null 2>&1 || true
+    fi
+}
+
 cmd_view() {
     if [ -f "$PLAN_FILE" ]; then
         cat "$PLAN_FILE"
@@ -133,6 +200,14 @@ case "${1:-}" in
         ;;
     edit-journal|ej)
         ${EDITOR:-vim} "$JOURNAL_FILE"
+        ;;
+    update|u|rebuild)
+        shift
+        cmd_update "$@"
+        ;;
+    perex)
+        shift
+        cmd_perex "$@"
         ;;
     status|sync)
         if command -v sync-scope >/dev/null 2>&1; then
@@ -169,6 +244,8 @@ case "${1:-}" in
         echo "  plan, p             Display plan.md"
         echo "  edit, e             Edit plan.md in \$EDITOR"
         echo "  edit-journal, ej    Edit journal.md in \$EDITOR"
+        echo "  update [days|all]   Rebuild HTML + generate perex from journal (--force, --offline)"
+        echo "  perex [days]        Generate/print editorial perex from journal (--force, --offline)"
         echo "  status              Show multi-device sync status"
         echo "  git [msg]           Save manual Git commit checkpoint & push"
         echo "  cron                Run nightly 23:45 archive routine"
