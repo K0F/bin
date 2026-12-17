@@ -24,9 +24,10 @@ fi
 # 2. Generování článků a broadsheetu
 echo "[2/6] Generování článků a broadsheetu pro $ISSUE..."
 cd /mnt/ssd/src/konzdat
+python3 lib/refresh_perex_from_dnes.py "$ISSUE" || true
 python3 lib/build_articles_18_to_21.py
 python3 lib/rebuild_all_clanky.py
-python3 lib/rebuild_issue_fast.py "$ISSUE"
+python3 lib/rebuild_issue_fast.py "$ISSUE" --publish
 
 # 3. XeLaTeX kompilace na t520
 echo "[3/6] Přenos zdrojů a kompilace 600 DPI XeLaTeX PDF na t520..."
@@ -52,7 +53,15 @@ rsync -rz --no-p --no-g --chmod=Dg+rws,Fg+rw lib/ /var/www/html/konzdat/lib/
 rsync -rz --no-p --no-g --chmod=Dg+rws,Fg+rw assets/ /var/www/html/konzdat/assets/
 if [ -f "$ISSUE_DIR/index.html" ]; then
     cp -f "$ISSUE_DIR/index.html" /var/www/html/konzdat/index.html
+    cp -f "$ISSUE_DIR/index.html" /var/www/html/konzdat/issue.html
 fi
+LOG_BASENAME="$(basename "$ISSUE_DIR")"
+ln -sfn "issues/$LOG_BASENAME" /var/www/html/konzdat/current
+ln -sfn "$LOG_BASENAME" /var/www/html/konzdat/issues/current
+ln -sfn "issues/$LOG_BASENAME/issue.pdf" /var/www/html/konzdat/latest.pdf
+ln -sfn "issues/$LOG_BASENAME/issue.pdf" /var/www/html/konzdat/issue.pdf
+ln -sfn "issues/$LOG_BASENAME/issue.md" /var/www/html/konzdat/issue.md
+ln -sfn "issues/$LOG_BASENAME/issue.txt" /var/www/html/konzdat/issue.txt
 chgrp -R www-data /var/www/html/konzdat/clanky /var/www/html/konzdat/issues /var/www/html/konzdat/Log_26_* /var/www/html/konzdat/lib 2>/dev/null || true
 chmod -R g+rwX /var/www/html/konzdat/clanky /var/www/html/konzdat/issues /var/www/html/konzdat/Log_26_* /var/www/html/konzdat/lib 2>/dev/null || true
 find /var/www/html/konzdat/clanky /var/www/html/konzdat/issues /var/www/html/konzdat/Log_26_* /var/www/html/konzdat/lib -type d -exec chmod g+s {} + 2>/dev/null || true

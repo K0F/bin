@@ -15,12 +15,13 @@ if [ ! -x "$SAMIZDAT_BIN" ]; then
     exit 0
 fi
 
-WEEK_NUM=$(date +%-V)
+WEEK_NUM=$(date +%-W)
 ISSUE_CODE="W$WEEK_NUM"
 
 echo "[dnes-konzdat-sync] Updating Konzdat ($ISSUE_CODE) from latest dnes entries..."
 
 cd "$KONZDAT_DIR"
+python3 lib/refresh_perex_from_dnes.py "$ISSUE_CODE" >/dev/null 2>&1 || true
 "$SAMIZDAT_BIN" build "$ISSUE_CODE" >/dev/null 2>&1 || true
 
 # Commit and push to boxC if there are changes
