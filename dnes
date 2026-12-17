@@ -9,8 +9,22 @@ HTML_DIR="${DNES_HTML_DIR:-/mnt/ssd/src/html}"
 HTML_BUILD="$HTML_DIR/build.sh"
 HTML_PEREX="$HTML_DIR/perex.sh"
 LOCK_FILE="/tmp/dnes-sync.lock"
+GIT_LOCK_FILE="/tmp/dnes-git.lock"
 LOG_DIR="$HOME/.local/state/dnes"
 mkdir -p "$LOG_DIR"
+
+syncthing_rescan() {
+    local cfg api_key=""
+    for cfg in "$HOME/.local/state/syncthing/config.xml" "$HOME/.config/syncthing/config.xml"; do
+        if [ -r "$cfg" ]; then
+            api_key=$(grep -oPm1 "(?<=<apikey>)[^<]+" "$cfg" 2>/dev/null || true)
+            [ -n "$api_key" ] && break
+        fi
+    done
+    if [ -n "$api_key" ]; then
+        curl -s -f -X POST -H "X-API-Key: $api_key" "http://127.0.0.1:8384/rest/db/scan?folder=dnes" >/dev/null 2>&1 || true
+    fi
+}
 
 # Prevent recursive self-invocation
 if [ "${DNES_IN_SUBPROCESS:-0}" = "1" ]; then
@@ -48,6 +62,14 @@ cmd_done() {
     echo "Logged to journal: [$time_now] $text"
 
     # Rebuild static HTML catalog (/mnt/ssd/src/html/index.html) + async Qwen perex refresh on bazina
+    # Pull latest fleet journal before rebuilding HTML + perex
+    (
+        exec 202>"$GIT_LOCK_FILE"
+        if flock -w 10 202; then
+            git -C "$PLAN_DIR" pull --rebase --autostash origin main >/dev/null 2>&1 || true
+        fi
+    )
+
     if [ -x "$HTML_BUILD" ]; then
         if command -v timeout >/dev/null 2>&1; then
             timeout 2 env DNES_JOURNAL="$JOURNAL_FILE" DNES_PEREX_MODE=cached "$HTML_BUILD" >/dev/null 2>&1 || true
@@ -65,22 +87,21 @@ cmd_done() {
         ) >/dev/null 2>&1 &
     fi
 
-    # Git checkpoint to trigger post-commit hook for Konzdat update
+    # Serialized git checkpoint + pull --rebase + push (prevents stale index.lock & drift)
     (
+        exec 202>"$GIT_LOCK_FILE"
+        flock -w 20 202 || exit 0
         cd "$PLAN_DIR"
         git add "$JOURNAL_FILE" 2>/dev/null || true
         if ! git diff-index --quiet HEAD -- 2>/dev/null; then
             git commit -m "dnes: $text" >/dev/null 2>&1 || true
-            git push origin main >/dev/null 2>&1 || true
         fi
-    ) &
+        git pull --rebase --autostash origin main >/dev/null 2>&1 || true
+        git push origin main >/dev/null 2>&1 || true
+    ) </dev/null >/dev/null 2>&1 &
 
     # Trigger Syncthing rescan so peers receive the entry immediately
-    local api_key
-    api_key=$(grep -oPm1 "(?<=<apikey>)[^<]+" "$HOME/.config/syncthing/config.xml" 2>/dev/null || true)
-    if [ -n "$api_key" ]; then
-        curl -s -f -X POST -H "X-API-Key: $api_key" "http://127.0.0.1:8384/rest/db/scan?folder=dnes" >/dev/null 2>&1 || true
-    fi
+    syncthing_rescan
 }
 
 cmd_cron() {
@@ -107,11 +128,7 @@ cmd_cron() {
     fi
 
     # Trigger Syncthing folder scan to ensure all peers have identical state
-    local api_key
-    api_key=$(grep -oPm1 "(?<=<apikey>)[^<]+" "$HOME/.config/syncthing/config.xml" 2>/dev/null || true)
-    if [ -n "$api_key" ]; then
-        curl -s -f -X POST -H "X-API-Key: $api_key" "http://127.0.0.1:8384/rest/db/scan?folder=dnes" >/dev/null 2>&1 || true
-    fi
+    syncthing_rescan
     echo "$(date '+%Y-%m-%d %H:%M:%S') - Nightly archive finished successfully."
 }
 
@@ -143,6 +160,14 @@ cmd_update() {
         esac
     done
 
+    # Pull latest fleet journal before rebuilding HTML + perex
+    (
+        exec 202>"$GIT_LOCK_FILE"
+        if flock -w 10 202; then
+            git -C "$PLAN_DIR" pull --rebase --autostash origin main >/dev/null 2>&1 || true
+        fi
+    )
+
     if [ -x "$HTML_BUILD" ]; then
         DNES_JOURNAL="$JOURNAL_FILE" \
         DNES_PEREX_MODE=sync \
@@ -163,11 +188,7 @@ cmd_update() {
     fi
 
     # Trigger Syncthing rescan so peers have the latest journal state
-    local api_key
-    api_key=$(grep -oPm1 "(?<=<apikey>)[^<]+" "$HOME/.config/syncthing/config.xml" 2>/dev/null || true)
-    if [ -n "$api_key" ]; then
-        curl -s -f -X POST -H "X-API-Key: $api_key" "http://127.0.0.1:8384/rest/db/scan?folder=dnes" >/dev/null 2>&1 || true
-    fi
+    syncthing_rescan
 }
 
 cmd_view() {
