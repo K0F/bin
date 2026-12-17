@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# qwen-logic — Fleet CLI wrapper for Qwen3-8B Neuro-Symbolic Logic Layer on bazina
+set -euo pipefail
+
+LOCAL_BIN="/mnt/ssd/src/qwen-logic/qwen_logic.py"
+
+HOST_SHORT="$(hostname -s 2>/dev/null || echo unknown)"
+if [ "$HOST_SHORT" = "bazina" ] || [ "$HOST_SHORT" = "permafrost" ]; then
+    exec python3 "$LOCAL_BIN" "$@"
+fi
+
+if command -v bwrap >/dev/null 2>&1 && python3 -c "import z3, sympy" >/dev/null 2>&1; then
+    exec python3 "$LOCAL_BIN" "$@"
+fi
+
+ARGS=""
+if [ "$#" -gt 0 ]; then
+    ARGS="$(printf '%q ' "$@")"
+fi
+
+SSH_FLAGS=(-o ConnectTimeout=4 -o BatchMode=yes)
+for a in "$@"; do
+    if [ "$a" = "-i" ] || [ "$a" = "--interactive" ]; then
+        SSH_FLAGS+=(-t)
+        break
+    fi
+done
+
+exec ssh "${SSH_FLAGS[@]}" bazina "python3 /mnt/ssd/src/qwen-logic/qwen_logic.py ${ARGS}"
