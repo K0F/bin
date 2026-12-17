@@ -60,9 +60,9 @@ cmd_done() {
     else
         (
             ssh -o ConnectTimeout=3 -o BatchMode=yes bazina \
-                "test -x /mnt/ssd/src/html/build.sh && DNES_JOURNAL=\"\$HOME/src/dnes/journal.md\" /mnt/ssd/src/html/build.sh" \
-                >/dev/null 2>&1 || true
-        ) </dev/null >/dev/null 2>&1 &
+                'tmp=$(mktemp /tmp/dnes_journal.XXXXXX); trap "rm -f \"$tmp\"" EXIT; cat > "$tmp"; test -x /mnt/ssd/src/html/build.sh && DNES_JOURNAL="$tmp" /mnt/ssd/src/html/build.sh' \
+                < "$JOURNAL_FILE" >/dev/null 2>&1 || true
+        ) >/dev/null 2>&1 &
     fi
 
     # Git checkpoint to trigger post-commit hook for Konzdat update
@@ -121,7 +121,8 @@ cmd_perex() {
         DNES_JOURNAL="$JOURNAL_FILE" "$HTML_PEREX" "${args[@]}" --stdout
     else
         ssh -o ConnectTimeout=4 -o BatchMode=yes bazina \
-            "DNES_JOURNAL=\"\$HOME/src/dnes/journal.md\" /mnt/ssd/src/html/perex.sh $(printf '%q ' "${args[@]}") --stdout"
+            "tmp=\$(mktemp /tmp/dnes_journal.XXXXXX); trap 'rm -f \"\$tmp\"' EXIT; cat > \"\$tmp\"; DNES_JOURNAL=\"\$tmp\" /mnt/ssd/src/html/perex.sh $(printf '%q ' "${args[@]}") --stdout" \
+            < "$JOURNAL_FILE"
     fi
 }
 
@@ -157,7 +158,8 @@ cmd_update() {
         fi
     else
         ssh -o ConnectTimeout=4 -o BatchMode=yes bazina \
-            "DNES_JOURNAL=\"\$HOME/src/dnes/journal.md\" DNES_PEREX_MODE=sync DNES_PEREX_FORCE=$force DNES_PEREX_OFFLINE=$offline /mnt/ssd/src/html/build.sh $(printf '%q' "$days") && echo '' && echo \"Perex (\$(awk -F= '\$1==\"source\"{print \$2}' /mnt/ssd/src/html/perex.meta 2>/dev/null || echo souhrn)):\" && cat /mnt/ssd/src/html/perex.txt"
+            "tmp=\$(mktemp /tmp/dnes_journal.XXXXXX); trap 'rm -f \"\$tmp\"' EXIT; cat > \"\$tmp\"; DNES_JOURNAL=\"\$tmp\" DNES_PEREX_MODE=sync DNES_PEREX_FORCE=$force DNES_PEREX_OFFLINE=$offline /mnt/ssd/src/html/build.sh $(printf '%q' "$days") && echo '' && echo \"Perex (\$(awk -F= '\$1==\"source\"{print \$2}' /mnt/ssd/src/html/perex.meta 2>/dev/null || echo souhrn)):\" && cat /mnt/ssd/src/html/perex.txt" \
+            < "$JOURNAL_FILE"
     fi
 
     # Trigger Syncthing rescan so peers have the latest journal state
