@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# mluv - zero-bloat CLI speech synthesizer for Czech TTS (Piper + eSpeak NG + RHVoice)
+# mluv - unified zero-bloat CLI Czech TTS across fleet (t520, bazina, boxC, stika, kapr, android proot)
 # Třísměnný provoz (3 x 8 h):
 #   06:00-13:59  Kasandra  (Piper neural female, ranní)
 #   14:00-21:59  eSpeak NG (třetí / odpolední směna)
@@ -9,16 +9,18 @@ set -e
 
 export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
 
-VOICES_DIR="$HOME/.local/share/piper/voices"
+VOICES_DIR="/usr/local/share/piper/voices"
+[ -d "$HOME/.local/share/piper/voices" ] && VOICES_DIR="$HOME/.local/share/piper/voices"
 KASANDRA="$VOICES_DIR/cs_CZ-kasandra-medium.onnx"
 JIRKA="$VOICES_DIR/cs_CZ-jirka-medium.onnx"
 ENGINE=""
 VOICE=""
 SPEED=1.0
+OUT_ONLY=""
 SHOW_WHO=0
 
 usage() {
-    echo "Použití: mluv [-f|--kasandra] [-m|--jirka] [-e|--espeak] [-r|--rhvoice] [-s|--speed RATE] [--who] [\"text ke čtení\"]"
+    echo "Použití: mluv [-f|--kasandra] [-m|--jirka] [-e|--espeak] [-r|--rhvoice] [-s|--speed RATE] [-o FILE] [--who] [\"text ke čtení\"]"
     echo "Směny (bez přepínače, 3x8 h):"
     echo "  06:00-13:59  Kasandra (Piper)"
     echo "  14:00-21:59  eSpeak NG"
@@ -79,6 +81,10 @@ while [[ $# -gt 0 ]]; do
             SPEED="$2"
             shift 2
             ;;
+        -o|--output)
+            OUT_ONLY="$2"
+            shift 2
+            ;;
         *)
             POSITIONAL+=("$1")
             shift
@@ -96,39 +102,58 @@ if [ "$SHOW_WHO" = "1" ]; then
 fi
 
 TEXT="${POSITIONAL[*]}"
-
-# If no positional arguments, read from stdin
-if [ -z "$TEXT" ]; then
+if [ -z "$TEXT" ] && [ ! -t 0 ]; then
     TEXT="$(cat)"
 fi
-
-if [ -z "$TEXT" ]; then
-    exit 0
-fi
+[ -z "$TEXT" ] && exit 0
 
 # Fonetická normalizace starořeckého jména τέχνη [tékʰnɛː]:
-TEXT="$(echo "$TEXT" | sed -E -e 's/τέχνη/Tékhné/g' -e 's/Techné/Téchné/g')"
+TEXT="$(printf '%s' "$TEXT" | sed -E -e 's/τέχνη/Tékhné/g' -e 's/Techné/Téchné/g')"
 
-if [ "$ENGINE" = "espeak" ]; then
-    ESPEAK_BIN="$(command -v espeak-ng || command -v espeak || true)"
-    if [ -n "$ESPEAK_BIN" ]; then
-        WPM="$(awk -v s="$SPEED" 'BEGIN { v = int(165 / (s > 0 ? s : 1)); if (v < 80) v = 80; if (v > 350) v = 350; print v }')"
-        "$ESPEAK_BIN" -v cs -s "$WPM" --stdout "$TEXT" | pw-play -
-        exit 0
-    fi
-    # Fallback na Piper pokud na uzlu není espeak-ng
-    ENGINE="piper"
-    VOICE="$KASANDRA"
+TERMUX_USR="/data/data/com.termux/files/usr"
+if [ -n "$OUT_ONLY" ]; then
+    TARGET_WAV="$OUT_ONLY"
+elif [ -x "$TERMUX_USR/bin/play-audio" ] && [ -d "$TERMUX_USR/tmp" ]; then
+    TARGET_WAV="$TERMUX_USR/tmp/mluv_$$.wav"
+    trap 'rm -f "$TARGET_WAV"' EXIT INT TERM
+else
+    TARGET_WAV="/tmp/mluv_$$.wav"
+    trap 'rm -f "$TARGET_WAV"' EXIT INT TERM
 fi
 
-if [ "$ENGINE" = "rhvoice" ]; then
-    echo "$TEXT" | RHVoice-test -p Zdenek -r 1.0 -v 1.0 | pw-play -
-else
-    if [ ! -f "$VOICE" ] && [ -f "$KASANDRA" ]; then
+synth_wav() {
+    if [ "$ENGINE" = "espeak" ]; then
+        local espeak_bin
+        espeak_bin="$(command -v espeak-ng || command -v espeak || true)"
+        if [ -n "$espeak_bin" ]; then
+            local wpm
+            wpm="$(awk -v s="$SPEED" 'BEGIN { v = int(165 / (s > 0 ? s : 1)); if (v < 80) v = 80; if (v > 350) v = 350; print v }')"
+            "$espeak_bin" -v cs -s "$wpm" -w "$TARGET_WAV" "$TEXT"
+            return 0
+        fi
+        ENGINE="piper"
         VOICE="$KASANDRA"
     fi
-    TMP_WAV="/tmp/mluv_$$.wav"
-    trap 'rm -f "$TMP_WAV"' EXIT INT TERM
-    echo "$TEXT" | piper --model "$VOICE" --length_scale "$SPEED" --output_file "$TMP_WAV" 2>/dev/null
-    pw-play "$TMP_WAV"
+
+    if [ "$ENGINE" = "rhvoice" ]; then
+        printf '%s\n' "$TEXT" | RHVoice-test -p Zdenek -r 1.0 -v 1.0 -o "$TARGET_WAV"
+    else
+        [ ! -f "$VOICE" ] && [ -f "$KASANDRA" ] && VOICE="$KASANDRA"
+        printf '%s\n' "$TEXT" | piper --model "$VOICE" --length_scale "$SPEED" --output_file "$TARGET_WAV" 2>/dev/null
+    fi
+}
+
+synth_wav
+[ -n "$OUT_ONLY" ] && exit 0
+
+if [ -x "$TERMUX_USR/bin/play-audio" ]; then
+    env -i PATH="$TERMUX_USR/bin" LD_LIBRARY_PATH="$TERMUX_USR/lib" "$TERMUX_USR/bin/play-audio" "$TARGET_WAV"
+elif command -v pw-play >/dev/null 2>&1; then
+    pw-play "$TARGET_WAV"
+elif command -v paplay >/dev/null 2>&1; then
+    paplay "$TARGET_WAV"
+elif command -v aplay >/dev/null 2>&1; then
+    aplay -q "$TARGET_WAV"
+elif command -v mpv >/dev/null 2>&1; then
+    mpv --no-video --really-quiet "$TARGET_WAV"
 fi
