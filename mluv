@@ -1,21 +1,46 @@
 #!/usr/bin/env bash
-# mluv - zero-bloat CLI speech synthesizer for Czech neural TTS (Piper)
-# Default voice: Kasandra (neural female)
-# Alternative: Jirka (neural male, -m), Zdenek/Radek (RHVoice, -r)
+# mluv - zero-bloat CLI speech synthesizer for Czech TTS (Piper + eSpeak NG + RHVoice)
+# Třísměnný provoz (3 x 8 h):
+#   06:00-13:59  Kasandra  (Piper neural female, ranní)
+#   14:00-21:59  eSpeak NG (třetí / odpolední směna)
+#   22:00-05:59  Jirka     (Piper neural male, noční)
 
 set -e
 
+export PATH="$HOME/.local/bin:/usr/local/bin:$PATH"
+
 VOICES_DIR="$HOME/.local/share/piper/voices"
-VOICE="$VOICES_DIR/cs_CZ-kasandra-medium.onnx"
+KASANDRA="$VOICES_DIR/cs_CZ-kasandra-medium.onnx"
+JIRKA="$VOICES_DIR/cs_CZ-jirka-medium.onnx"
+ENGINE=""
+VOICE=""
 SPEED=1.0
+SHOW_WHO=0
 
 usage() {
-    echo "Použití: mluv [-m|--jirka] [-f|--kasandra] [-r|--rhvoice] [-s|--speed RATE] [\"text ke čtení\"]"
-    echo "Příklady:"
-    echo "  mluv \"Ahoj Kofe, systém běží bez závad.\""
-    echo "  echo \"Zpráva ze schránky\" | mluv"
-    echo "  mluv -m \"Hlas Jirka mluví.\""
+    echo "Použití: mluv [-f|--kasandra] [-m|--jirka] [-e|--espeak] [-r|--rhvoice] [-s|--speed RATE] [--who] [\"text ke čtení\"]"
+    echo "Směny (bez přepínače, 3x8 h):"
+    echo "  06:00-13:59  Kasandra (Piper)"
+    echo "  14:00-21:59  eSpeak NG"
+    echo "  22:00-05:59  Jirka (Piper)"
     exit 0
+}
+
+select_shift() {
+    local hr="${MLUV_HOUR:-$(date +%H)}"
+    hr=$((10#$hr))
+    if (( hr >= 6 && hr < 14 )); then
+        ENGINE="piper"
+        VOICE="$KASANDRA"
+        SHIFT_INFO="kasandra (06:00-14:00 ranni)"
+    elif (( hr >= 14 && hr < 22 )); then
+        ENGINE="espeak"
+        SHIFT_INFO="espeak (14:00-22:00 odpoledni)"
+    else
+        ENGINE="piper"
+        VOICE="$JIRKA"
+        SHIFT_INFO="jirka (22:00-06:00 nocni)"
+    fi
 }
 
 POSITIONAL=()
@@ -24,16 +49,30 @@ while [[ $# -gt 0 ]]; do
         -h|--help)
             usage
             ;;
+        --who|--shift)
+            SHOW_WHO=1
+            shift
+            ;;
         -m|--jirka)
-            VOICE="$VOICES_DIR/cs_CZ-jirka-medium.onnx"
+            ENGINE="piper"
+            VOICE="$JIRKA"
+            SHIFT_INFO="jirka (manual)"
             shift
             ;;
         -f|--kasandra)
-            VOICE="$VOICES_DIR/cs_CZ-kasandra-medium.onnx"
+            ENGINE="piper"
+            VOICE="$KASANDRA"
+            SHIFT_INFO="kasandra (manual)"
+            shift
+            ;;
+        -e|--espeak)
+            ENGINE="espeak"
+            SHIFT_INFO="espeak (manual)"
             shift
             ;;
         -r|--rhvoice)
-            USE_RHVOICE=1
+            ENGINE="rhvoice"
+            SHIFT_INFO="rhvoice (manual)"
             shift
             ;;
         -s|--speed)
@@ -47,6 +86,15 @@ while [[ $# -gt 0 ]]; do
     esac
 done
 
+if [ -z "$ENGINE" ]; then
+    select_shift
+fi
+
+if [ "$SHOW_WHO" = "1" ]; then
+    echo "$SHIFT_INFO"
+    exit 0
+fi
+
 TEXT="${POSITIONAL[*]}"
 
 # If no positional arguments, read from stdin
@@ -58,13 +106,27 @@ if [ -z "$TEXT" ]; then
     exit 0
 fi
 
-# Fonetická normalizace starořeckého jména τέχνη [tékʰnɛː] pro český hlas Kasandra:
-# V klasické attičtině je χ aspirovaná plozíva [kʰ] a η dlouhé otevřené [ɛː], nikoliv novořecké [i].
+# Fonetická normalizace starořeckého jména τέχνη [tékʰnɛː]:
 TEXT="$(echo "$TEXT" | sed -E -e 's/τέχνη/Tékhné/g' -e 's/Techné/Téchné/g')"
 
-if [ "$USE_RHVOICE" = "1" ]; then
+if [ "$ENGINE" = "espeak" ]; then
+    ESPEAK_BIN="$(command -v espeak-ng || command -v espeak || true)"
+    if [ -n "$ESPEAK_BIN" ]; then
+        WPM="$(awk -v s="$SPEED" 'BEGIN { v = int(165 / (s > 0 ? s : 1)); if (v < 80) v = 80; if (v > 350) v = 350; print v }')"
+        "$ESPEAK_BIN" -v cs -s "$WPM" --stdout "$TEXT" | pw-play -
+        exit 0
+    fi
+    # Fallback na Piper pokud na uzlu není espeak-ng
+    ENGINE="piper"
+    VOICE="$KASANDRA"
+fi
+
+if [ "$ENGINE" = "rhvoice" ]; then
     echo "$TEXT" | RHVoice-test -p Zdenek -r 1.0 -v 1.0 | pw-play -
 else
+    if [ ! -f "$VOICE" ] && [ -f "$KASANDRA" ]; then
+        VOICE="$KASANDRA"
+    fi
     TMP_WAV="/tmp/mluv_$$.wav"
     trap 'rm -f "$TMP_WAV"' EXIT INT TERM
     echo "$TEXT" | piper --model "$VOICE" --length_scale "$SPEED" --output_file "$TMP_WAV" 2>/dev/null
