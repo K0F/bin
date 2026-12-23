@@ -1,0 +1,101 @@
+#!/usr/bin/env bash
+# fin-tisk — Final 600 DPI Monochrome Unidirectional Print (Brother DCP-J4120DW)
+# Default: BRResolution=Best (600 DPI), BRMonoColor=Mono, BRBiDir=OFF, PageSize=A4
+# Supports:
+#   - Bit-exact .ps (sent directly, skips pdf2ps)
+#   - 1-bit PNG/PBM (auto-wrapped into bit-exact 4808x6868 600 DPI Level-2 PS, 1 dot = 1 px)
+#   - Vector .pdf (printed with print-scaling=none, Best/Mono/BiDir=OFF; pass --dotpx to rasterize 1:1 @ 600 DPI)
+set -euo pipefail
+
+PRINTER="${PRINTER:-DCPJ4120DW}"
+DOTPX=0
+EXTRA_OPTS=()
+FILES=()
+
+usage() {
+    cat <<'EOF'
+Usage: fin-tisk [--dotpx] [-o lp-option ...] <file.ps|file.pdf|file.png> [...]
+Default: Brother DCP-J4120DW, A4, BRResolution=Best (600 DPI), BRMonoColor=Mono, BRBiDir=OFF.
+  --dotpx   Convert PDF/image to bit-exact 4808x6868 1-bit 600 DPI PostScript (1 dot = 1 px).
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -h|--help) usage; exit 0 ;;
+        --dotpx) DOTPX=1; shift ;;
+        -o) EXTRA_OPTS+=("-o" "$2"); shift 2 ;;
+        -n) EXTRA_OPTS+=("-n" "$2"); shift 2 ;;
+        -d) PRINTER="$2"; shift 2 ;;
+        *) FILES+=("$1"); shift ;;
+    esac
+done
+
+if [[ ${#FILES[@]} -eq 0 ]]; then
+    usage >&2
+    exit 1
+fi
+
+LP_BASE=(lp -d "$PRINTER" -o PageSize=A4 -o BRResolution=Best -o BRMonoColor=Mono -o BRBiDir=OFF -o print-scaling=none)
+
+wrap_image_to_ps() {
+    local src="$1" dst="$2"
+    python3 - "$src" "$dst" <<'PY'
+import base64, sys, zlib
+from pathlib import Path
+from PIL import Image
+
+src, dst = Path(sys.argv[1]), Path(sys.argv[2])
+W, H, DPI = 4808, 6868, 600
+im = Image.open(src).convert("1")
+canvas = Image.new("1", (W, H), 1)
+if im.size == (W, H):
+    canvas = im
+elif im.size == (4960, 7016) or im.size == (4961, 7016):
+    # Full A4 600 DPI sheet -> crop exact 9pt (75 dot) hardware printable area
+    canvas = im.crop((75, 75, 75 + W, 75 + H))
+else:
+    # Center without fractional scaling (strict dot=px!)
+    ox = max(0, (W - im.width) // 2)
+    oy = max(0, (H - im.height) // 2)
+    canvas.paste(im.crop((0, 0, min(im.width, W), min(im.height, H))), (ox, oy))
+
+comp = zlib.compress(canvas.tobytes(), 9)
+a85 = base64.a85encode(comp, adobe=True, wrapcol=78)[2:]
+w_pt, h_pt = W * 72.0 / DPI, H * 72.0 / DPI
+ps = (
+    b"%!PS-Adobe-3.0\n%%BoundingBox: 0 0 595 842\n%%Pages: 1\n%%Page: 1 1\ngsave\n"
+    b"9.000000 9.000000 translate\n"
+    + f"{w_pt:.6f} {h_pt:.6f} scale\n".encode()
+    + f"{W} {H} 1 [{W} 0 0 -{H} 0 {H}] currentfile /ASCII85Decode filter /FlateDecode filter image\n".encode()
+    + a85
+    + b"\ngrestore\nshowpage\n%%EOF\n"
+)
+dst.write_bytes(ps)
+PY
+}
+
+TMPDIR_WORK=$(mktemp -d /tmp/fin-tisk.XXXXXX)
+trap 'rm -rf "$TMPDIR_WORK"' EXIT
+
+for f in "${FILES[@]}"; do
+    if [[ ! -f "$f" ]]; then
+        echo "fin-tisk: file not found: $f" >&2
+        exit 1
+    fi
+    ext="${f##*.}"
+    ext="${ext,,}"
+    if [[ "$ext" == "png" || "$ext" == "pbm" || "$ext" == "bmp" ]]; then
+        out_ps="$TMPDIR_WORK/$(basename "$f").ps"
+        wrap_image_to_ps "$f" "$out_ps"
+        "${LP_BASE[@]}" "${EXTRA_OPTS[@]}" "$out_ps"
+    elif [[ "$ext" == "pdf" && "$DOTPX" -eq 1 ]]; then
+        out_pbm="$TMPDIR_WORK/page"
+        pdftoppm -r 600 -mono -singlefile "$f" "$out_pbm"
+        out_ps="$TMPDIR_WORK/$(basename "$f").ps"
+        wrap_image_to_ps "${out_pbm}.pbm" "$out_ps"
+        "${LP_BASE[@]}" "${EXTRA_OPTS[@]}" "$out_ps"
+    else
+        "${LP_BASE[@]}" "${EXTRA_OPTS[@]}" "$f"
+    fi
+done
