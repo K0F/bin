@@ -136,9 +136,6 @@ prepare_photo_1bit() {
     if [[ "$USE_CLAHE" -eq 1 ]]; then
         if "$im_bin" -help 2>&1 | grep -qi -- '-clahe'; then
             args+=(-clahe "$CLAHE")
-        else
-            # IM6 fallback (e.g. boxC) without -clahe: gentle local micro-contrast
-            args+=(-unsharp 0x8+0.6+0)
         fi
     fi
     args+=(
