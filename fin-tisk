@@ -126,27 +126,45 @@ prepare_photo_1bit() {
     local src="$1" dst="$2"
     local im_bin
     im_bin="$(detect_im)"
-    local args=(
-        "$src"
-        -filter Lanczos -resize 4808x6868
-        -unsharp "$UNSHARP"
-        -colorspace Gray
-        -gamma "$GAMMA"
-    )
-    if [[ "$USE_CLAHE" -eq 1 ]]; then
-        if "$im_bin" -help 2>&1 | grep -qi -- '-clahe'; then
+    if [[ "$im_bin" == "magick" ]]; then
+        local args=(
+            "$src"
+            -filter Lanczos -resize 4808x6868
+            -unsharp "$UNSHARP"
+            -colorspace Gray
+            -gamma "$GAMMA"
+        )
+        if [[ "$USE_CLAHE" -eq 1 ]]; then
             args+=(-clahe "$CLAHE")
         fi
+        args+=(
+            -level "0%,${WHITE_CLIP}"
+            +level "${BLACK_CAP},100%"
+            -dither FloydSteinberg
+            -remap pattern:gray50
+            -define png:bit-depth=1
+            "$dst"
+        )
+        magick "${args[@]}"
+    else
+        # Fast low-RAM IM6 path (e.g. RPi4 boxC with 256MiB policy): Gray first + C-speed PIL Floyd-Steinberg
+        local gray_tmp="${dst%.png}_gray.png"
+        convert "$src" \
+            -colorspace Gray \
+            -filter Lanczos -resize 4808x6868 \
+            -unsharp "$UNSHARP" \
+            -gamma "$GAMMA" \
+            -level "0%,${WHITE_CLIP}" \
+            +level "${BLACK_CAP},100%" \
+            -depth 8 "$gray_tmp"
+        python3 - "$gray_tmp" "$dst" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1]).convert("L")
+im.convert("1", dither=Image.Dither.FLOYDSTEINBERG).save(sys.argv[2], bits=1)
+PY
+        rm -f "$gray_tmp"
     fi
-    args+=(
-        -level "0%,${WHITE_CLIP}"
-        +level "${BLACK_CAP},100%"
-        -dither FloydSteinberg
-        -remap pattern:gray50
-        -define png:bit-depth=1
-        "$dst"
-    )
-    "$im_bin" "${args[@]}"
 }
 
 wrap_image_to_ps() {
