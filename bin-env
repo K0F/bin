@@ -44,10 +44,19 @@ esac
 unset _ARCH
 
 # X11 Display Redirection (Fleet client -> t520 central display)
-if [ "$FLEET_NODE" = "bazina" ] || [ "$FLEET_NODE" = "permafrost" ] || [ "$FLEET_NODE" = "boxC" ] || [ "$FLEET_NODE" = "boxc" ]; then
+# Default: bazina/permafrost -> t520, boxC -> self (local :0; opt-in only)
+if [ "$FLEET_NODE" = "bazina" ] || [ "$FLEET_NODE" = "permafrost" ]; then
     _X11_TARGET="t520"
     [ -f "$HOME/.config/x11-target" ] && _X11_TARGET="$(cat "$HOME/.config/x11-target" 2>/dev/null)"
     if [ "$_X11_TARGET" = "t520" ]; then
+        export DISPLAY=":10"
+        export XAUTHORITY="${HOME}/.Xauthority"
+    fi
+    unset _X11_TARGET
+elif [ "$FLEET_NODE" = "boxC" ] || [ "$FLEET_NODE" = "boxc" ]; then
+    _X11_TARGET="self"
+    [ -f "$HOME/.config/x11-target" ] && _X11_TARGET="$(cat "$HOME/.config/x11-target" 2>/dev/null)"
+    if [ "$_X11_TARGET" = "t520" ] && [ -S "/tmp/.X11-unix/X10" ]; then
         export DISPLAY=":10"
         export XAUTHORITY="${HOME}/.Xauthority"
     fi

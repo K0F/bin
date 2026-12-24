@@ -1,36 +1,133 @@
 #!/usr/bin/python3
-import time, subprocess, sys
+"""archer-watchdog: Router-aware Archer VR400 WAN watchdog (boxC primary, t520 backup).
 
-ROLE = "primary" if "boxc" in sys.argv else "backup"
-FAIL_LIMIT = 2 if ROLE == "primary" else 6
+- Uses only debian.org (-4 -W 5) for external WAN checks (tolerates upload bufferbloat).
+- Respects ~70-105s VDSL2 training window (FAIL_LIMIT=8 on boxC, 18 on t520).
+- Queries archer-ctl status --json before acting: never reboots during VDSL training,
+  never collides with a recent reboot, and skips reboot on pure bufferbloat when PPPoE
+  is Connected and the ISP gateway responds.
+"""
+import json
+import subprocess
+import sys
+import time
+
+ROLE = "primary" if "boxc" in [a.lower() for a in sys.argv[1:]] else "backup"
+FAIL_LIMIT = 8 if ROLE == "primary" else 18
+MIN_UPTIME_GUARD = 180 if ROLE == "primary" else 240
+CHECK_INTERVAL = 20
+SOFT_WAIT = 60
 COOLDOWN = 600
+ROUTER_IP = "192.168.1.1"
+ARCHER_CTL = "/home/kof/bin/archer-ctl"
+LOG_FILE = "/tmp/archer-watchdog.log"
 
-def check_wan():
-    try:
-        subprocess.check_call(["ping", "-c", "1", "-W", "2", "debian.org"])
-        return True
-    except:
-        return False
 
 def log(msg):
-    with open("/tmp/archer-watchdog.log", "a") as f:
-        f.write(f"{time.ctime()}: {msg}\n")
-    print(f"{time.ctime()}: {msg}")
+    line = f"{time.ctime()}: [{ROLE}] {msg}"
+    try:
+        with open(LOG_FILE, "a", encoding="utf-8") as f:
+            f.write(line + "\n")
+    except OSError:
+        pass
+    print(line, flush=True)
 
-fails = 0
-while True:
-    if check_wan():
-        fails = 0
-    else:
+
+def ping_ok(target, timeout_s=5):
+    try:
+        r = subprocess.run(
+            ["ping", "-4", "-c", "1", "-W", str(timeout_s), target],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=timeout_s + 3,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+def get_router_status():
+    try:
+        out = subprocess.check_output(
+            [ARCHER_CTL, "status", "--json"],
+            stderr=subprocess.DEVNULL,
+            timeout=10,
+        )
+        return json.loads(out.decode("utf-8"))
+    except Exception:
+        return None
+
+
+def main():
+    log(f"Started (FAIL_LIMIT={FAIL_LIMIT}, MIN_UPTIME_GUARD={MIN_UPTIME_GUARD}s, ping=-4 -W 5 debian.org)")
+    fails = 0
+    while True:
+        if ping_ok("debian.org", timeout_s=5):
+            if fails > 0:
+                log(f"WAN recovered after {fails} fail(s)")
+            fails = 0
+            time.sleep(CHECK_INTERVAL)
+            continue
+
+        # Never blame WAN if local LAN gateway itself is unreachable
+        if not ping_ok(ROUTER_IP, timeout_s=2):
+            log("LAN gateway 192.168.1.1 unreachable; skipping WAN action")
+            time.sleep(CHECK_INTERVAL)
+            continue
+
         fails += 1
-        log(f"WAN fail count: {fails}")
-        if fails == FAIL_LIMIT:
+        log(f"WAN fail count: {fails}/{FAIL_LIMIT}")
+
+        if fails >= FAIL_LIMIT:
+            st = get_router_status()
+            if st is not None:
+                dsl_st = st.get("dsl_status", "")
+                dsl_up = int(st.get("dsl_uptime_s", 0) or 0)
+                wan_st = st.get("wan_status", "")
+                wan_up = int(st.get("wan_uptime_s", 0) or 0)
+                gw = st.get("gateway", "")
+
+                # Guard 1: Router recently rebooted or VDSL2 currently training
+                if (dsl_st != "Up" and dsl_up == 0) or (0 < dsl_up < MIN_UPTIME_GUARD) or (0 < wan_up < MIN_UPTIME_GUARD):
+                    log(f"Deferring: router training/recent up (dsl={dsl_st}/{dsl_up}s, wan={wan_st}/{wan_up}s < {MIN_UPTIME_GUARD}s)")
+                    fails = 0
+                    time.sleep(60)
+                    continue
+
+                # Guard 2: Pure bufferbloat check — PPPoE Connected & ISP peer GW reachable
+                if dsl_st == "Up" and wan_st == "Connected" and gw and ping_ok(gw, timeout_s=5):
+                    log(f"PPPoE Connected & ISP gateway {gw} reachable (bufferbloat, not outage); skipping reconnect/reboot")
+                    fails = 0
+                    time.sleep(CHECK_INTERVAL)
+                    continue
+
             log("Attempting soft reconnect...")
-            subprocess.run(["/home/kof/bin/archer-ctl", "reconnect"])
-            time.sleep(45)
-            if not check_wan():
-                log("Soft reconnect failed, triggering hard reboot...")
-                subprocess.run(["/home/kof/bin/archer-ctl", "reboot"])
-                time.sleep(COOLDOWN)
+            subprocess.run([ARCHER_CTL, "reconnect"], check=False)
+            time.sleep(SOFT_WAIT)
+
+            if ping_ok("debian.org", timeout_s=5):
+                log("Soft reconnect succeeded")
                 fails = 0
-    time.sleep(20)
+                time.sleep(CHECK_INTERVAL)
+                continue
+
+            # Re-check router uptime before escalating to hard reboot
+            st2 = get_router_status()
+            if st2 is not None:
+                dsl_up2 = int(st2.get("dsl_uptime_s", 0) or 0)
+                if 0 < dsl_up2 < MIN_UPTIME_GUARD:
+                    log(f"Deferring hard reboot: router already recovering (dsl_uptime={dsl_up2}s)")
+                    fails = 0
+                    time.sleep(60)
+                    continue
+
+            log("Soft reconnect failed, triggering hard reboot...")
+            subprocess.run([ARCHER_CTL, "reboot"], check=False)
+            time.sleep(COOLDOWN)
+            fails = 0
+
+        time.sleep(CHECK_INTERVAL)
+
+
+if __name__ == "__main__":
+    main()

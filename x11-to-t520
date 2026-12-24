@@ -112,10 +112,11 @@ set_target_t520() {
 
 set_target_self() {
     echo "self" > "$TARGET_FILE"
-    stop_tunnel
     if command -v systemctl >/dev/null 2>&1; then
+        systemctl --user disable --now x11-to-t520.service >/dev/null 2>&1 || true
         systemctl --user set-environment DISPLAY=":0" 2>/dev/null || true
     fi
+    stop_tunnel
     export DISPLAY=":0"
 }
 
@@ -195,7 +196,10 @@ case "$ACTION" in
         echo "=========================================================="
         ;;
     status)
-        current_target="t520"
+        current_target="self"
+        case "$(hostname -s 2>/dev/null)" in
+            bazina*|permafrost*) current_target="t520" ;;
+        esac
         [ -f "$TARGET_FILE" ] && current_target=$(cat "$TARGET_FILE")
         echo "=========================================================="
         echo " 🖥️  X11 Redirection Status"

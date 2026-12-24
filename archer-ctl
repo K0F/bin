@@ -1,57 +1,157 @@
 #!/usr/bin/python3
-import socket, time, sys, os
+"""archer-ctl: TP-Link Archer VR400 CLI controller (Telnet + UPnP)."""
+import json
+import os
+import socket
+import subprocess
+import sys
+import time
 
+ROUTER_IP = "192.168.1.1"
 PASS_FILE = os.path.expanduser("~/.config/archer/pass")
+WAN_CONN = "pppoe_ptm_848_0_d"
+
 
 def get_pass():
-    with open(PASS_FILE, "r") as f:
+    with open(PASS_FILE, "r", encoding="utf-8") as f:
         return f.read().strip()
 
-def send_telnet(cmd, wait=0.5):
-    s = socket.create_connection(("192.168.1.1", 23), timeout=5)
+
+def telnet_cmds(cmds, wait=0.8):
+    s = socket.create_connection((ROUTER_IP, 23), timeout=5)
     s.settimeout(1.0)
-    def recv_all(sock, wait=0.5):
-        end = time.time() + wait
+
+    def recv_all(timeout_s=0.6):
+        end = time.time() + timeout_s
         buf = b""
         while time.time() < end:
             try:
-                chunk = sock.recv(4096)
-                if not chunk: break
-                i = 0; clean = bytearray()
+                chunk = s.recv(4096)
+                if not chunk:
+                    break
+                i = 0
+                clean = bytearray()
                 while i < len(chunk):
                     if chunk[i] == 255 and i + 2 < len(chunk):
-                        cmd_b, opt = chunk[i+1], chunk[i+2]
-                        if cmd_b in (251, 252): sock.sendall(bytes([255, 254, opt]))
-                        elif cmd_b in (253, 254): sock.sendall(bytes([255, 252, opt]))
+                        cmd_b, opt = chunk[i + 1], chunk[i + 2]
+                        if cmd_b in (251, 252):
+                            s.sendall(bytes([255, 254, opt]))
+                        elif cmd_b in (253, 254):
+                            s.sendall(bytes([255, 252, opt]))
                         i += 3
-                    else: clean.append(chunk[i]); i += 1
+                    else:
+                        clean.append(chunk[i])
+                        i += 1
                 buf += bytes(clean)
-            except socket.timeout: break
+            except socket.timeout:
+                break
         return buf.decode("utf-8", errors="replace")
 
-    recv_all(s, 1.0)
+    recv_all(0.8)
     s.sendall((get_pass() + "\r\n").encode())
-    recv_all(s, 0.5)
-    s.sendall((cmd + "\r\n").encode())
-    res = recv_all(s, wait)
+    recv_all(0.5)
+    outputs = []
+    for cmd in cmds:
+        s.sendall((cmd + "\r\n").encode())
+        outputs.append(recv_all(wait))
     s.close()
-    return res
+    return outputs
+
+
+def parse_kv(text):
+    kv = {}
+    for line in text.splitlines():
+        line = line.strip()
+        if "=" in line and not line.startswith("TP-Link"):
+            k, v = line.split("=", 1)
+            kv[k.strip()] = v.strip()
+    return kv
+
+
+def _int(kv, key, default=0):
+    try:
+        return int(kv.get(key, default))
+    except ValueError:
+        return default
+
+
+def get_status():
+    adsl_raw, wan_raw = telnet_cmds(
+        ["adsl show info", f"wan show connection info {WAN_CONN}"],
+        wait=0.9,
+    )
+    a = parse_kv(adsl_raw)
+    w = parse_kv(wan_raw)
+    return {
+        "dsl_status": a.get("status", "Unknown"),
+        "modulation": a.get("modulationType", ""),
+        "sra": a.get("X_TP_SRA", ""),
+        "up_kbps": _int(a, "upstreamCurrRate"),
+        "down_kbps": _int(a, "downstreamCurrRate"),
+        "up_max_kbps": _int(a, "upstreamMaxRate"),
+        "down_max_kbps": _int(a, "downstreamMaxRate"),
+        "snr_up_db": round(_int(a, "upstreamNoiseMargin") / 10.0, 1),
+        "snr_down_db": round(_int(a, "downstreamNoiseMargin") / 10.0, 1),
+        "dsl_train_s": _int(a, "X_TP_LastUpMoment"),
+        "dsl_uptime_s": _int(a, "X_TP_UpTime"),
+        "wan_status": w.get("connectionStatus", "Unknown"),
+        "wan_uptime_s": _int(w, "uptime"),
+        "wan_error": w.get("lastConnectionError", ""),
+        "wan_ip": w.get("externalIPAddress", ""),
+        "gateway": w.get("defaultGateway", ""),
+    }
+
+
+def main():
+    op = sys.argv[1] if len(sys.argv) > 1 else "status"
+    as_json = "--json" in sys.argv[2:]
+
+    if op == "status":
+        st = get_status()
+        if as_json:
+            print(json.dumps(st, ensure_ascii=False))
+        else:
+            print(
+                f"DSL: {st['dsl_status']} ({st['modulation']}, SRA={st['sra']}) "
+                f"{st['up_kbps']}/{st['down_kbps']} kbps "
+                f"(SNR {st['snr_up_db']}/{st['snr_down_db']} dB, "
+                f"uptime {st['dsl_uptime_s']}s, train {st['dsl_train_s']}s)"
+            )
+            print(
+                f"WAN: {st['wan_status']} IP={st['wan_ip']} GW={st['gateway']} "
+                f"(uptime {st['wan_uptime_s']}s, err={st['wan_error']})"
+            )
+    elif op == "dsl":
+        print(telnet_cmds(["adsl show info"], wait=1.0)[0])
+    elif op == "reboot":
+        print("Triggering hard reboot via Telnet...")
+        telnet_cmds(["dev reboot"], wait=2.0)
+    elif op == "reconnect":
+        print("Triggering soft reconnect via UPnP...")
+        upnp = f"http://{ROUTER_IP}:1900/upnp/control/7cf17e3aec09/WANIPConn1"
+        subprocess.run(
+            [
+                "curl", "-s", "--max-time", "5",
+                "-H", "SOAPAction:urn:schemas-upnp-org:service:WANIPConnection:1#ForceTermination",
+                "-d", "<s:Envelope><s:Body><u:ForceTermination xmlns:u='urn:schemas-upnp-org:service:WANIPConnection:1'/></s:Body></s:Envelope>",
+                upnp,
+            ],
+            check=False,
+        )
+        time.sleep(3)
+        subprocess.run(
+            [
+                "curl", "-s", "--max-time", "5",
+                "-H", "SOAPAction:urn:schemas-upnp-org:service:WANIPConnection:1#RequestConnection",
+                "-d", "<s:Envelope><s:Body><u:RequestConnection xmlns:u='urn:schemas-upnp-org:service:WANIPConnection:1'/></s:Body></s:Envelope>",
+                upnp,
+            ],
+            check=False,
+        )
+    else:
+        print("Usage: archer-ctl [status [--json]|dsl|reconnect|reboot]")
+        sys.exit(2)
+
 
 if __name__ == "__main__":
-    op = sys.argv[1] if len(sys.argv) > 1 else "status"
-    if op == "reboot":
-        print("Triggering hard reboot via Telnet...")
-        send_telnet("dev reboot", 2.0)
-    elif op == "dsl":
-        print(send_telnet("adsl show info", 1.0))
-    elif op == "reconnect":
-        # Using simple subprocess for UPnP SOAP instead of complex socket
-        import subprocess
-        print("Triggering soft reconnect via UPnP...")
-        # Note: This requires standard curl/wget if not using pure python
-        # Keeping it simple for now as planned
-        subprocess.run(["curl", "-s", "-H", "SOAPAction:urn:schemas-upnp-org:service:WANIPConnection:1#ForceTermination", "-d", "<s:Envelope><s:Body><u:ForceTermination xmlns:u='urn:schemas-upnp-org:service:WANIPConnection:1'/></s:Body></s:Envelope>", "http://192.168.1.1:1900/upnp/control/7cf17e3aec09/WANIPConn1"])
-        time.sleep(3)
-        subprocess.run(["curl", "-s", "-H", "SOAPAction:urn:schemas-upnp-org:service:WANIPConnection:1#RequestConnection", "-d", "<s:Envelope><s:Body><u:RequestConnection xmlns:u='urn:schemas-upnp-org:service:WANIPConnection:1'/></s:Body></s:Envelope>", "http://192.168.1.1:1900/upnp/control/7cf17e3aec09/WANIPConn1"])
-    else:
-        print("Usage: archer-ctl [status|reconnect|reboot|dsl]")
+    main()
