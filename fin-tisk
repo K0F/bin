@@ -1,22 +1,63 @@
 #!/usr/bin/env bash
 # fin-tisk — Final 600 DPI Monochrome Unidirectional Print (Brother DCP-J4120DW)
-# Default: BRResolution=Best (600 DPI), BRMonoColor=Mono, BRBiDir=OFF, PageSize=A4
-# Supports:
-#   - Bit-exact .ps (sent directly, skips pdf2ps)
-#   - 1-bit PNG/PBM (auto-wrapped into bit-exact 4808x6868 600 DPI Level-2 PS, 1 dot = 1 px)
-#   - Vector .pdf (printed with print-scaling=none, Best/Mono/BiDir=OFF; pass --dotpx to rasterize 1:1 @ 600 DPI)
+#
+# Verified fleet defaults (Brother DCP-J4120DW, plain A4 paper, 600 DPI):
+#   CUPS:     PageSize=A4, BRResolution=Best (600 DPI), BRMonoColor=Mono,
+#             BRBiDir=OFF, BRDuplex=None, print-scaling=none
+#   1-bit:    Exact 4808x6868 Level-2 PostScript (1 dot = 1 px, skips pdf2ps)
+#   Photo/8b: Single-pass Lanczos -> 4808x6868, unsharp 0x1.2+0.6+0.02,
+#             Gray, gamma 2.3 (inkjet dot-gain compensation), CLAHE 15x15%+128+2,
+#             white clip 0%,92% (0% halo), black cap +level 18%,100% (~42% shadow ink),
+#             true 1-bit Floyd-Steinberg (-remap pattern:gray50) -> 4808x6868 dot=px PS.
+#
+# Optional overrides: ~/.config/fin-tisk.conf or env vars (FIN_TISK_*) or CLI flags.
 set -euo pipefail
 
-PRINTER="${PRINTER:-DCPJ4120DW}"
+# Optional user/system override config
+[[ -r /etc/fin-tisk.conf ]] && source /etc/fin-tisk.conf
+[[ -r "${HOME}/.config/fin-tisk.conf" ]] && source "${HOME}/.config/fin-tisk.conf"
+
+PRINTER="${PRINTER:-${FIN_TISK_PRINTER:-DCPJ4120DW}}"
+GAMMA="${FIN_TISK_GAMMA:-2.3}"
+CLAHE="${FIN_TISK_CLAHE:-15x15%+128+2}"
+USE_CLAHE="${FIN_TISK_USE_CLAHE:-1}"
+WHITE_CLIP="${FIN_TISK_WHITE_CLIP:-92%}"
+BLACK_CAP="${FIN_TISK_BLACK_CAP:-18%}"
+UNSHARP="${FIN_TISK_UNSHARP:-0x1.2+0.6+0.02}"
+
 DOTPX=0
+FORCE_PHOTO=0
+DRY_RUN=0
+OUT_PNG=""
 EXTRA_OPTS=()
 FILES=()
 
 usage() {
     cat <<'EOF'
-Usage: fin-tisk [--dotpx] [-o lp-option ...] <file.ps|file.pdf|file.png> [...]
-Default: Brother DCP-J4120DW, A4, BRResolution=Best (600 DPI), BRMonoColor=Mono, BRBiDir=OFF.
-  --dotpx   Convert PDF/image to bit-exact 4808x6868 1-bit 600 DPI PostScript (1 dot = 1 px).
+Usage: fin-tisk [options] <file.ps|file.pdf|file.png|file.jpg|...> [...]
+
+Brother DCP-J4120DW calibrated defaults:
+  PageSize=A4, BRResolution=Best (600 DPI), BRMonoColor=Mono, BRBiDir=OFF,
+  BRDuplex=None, print-scaling=none.
+
+Photo / grayscale dot-gain defaults (auto-applied to color/8-bit images):
+  Lanczos 4808x6868, unsharp 0x1.2+0.6+0.02, gamma 2.3, CLAHE 15x15%+128+2,
+  white clip 92%, black cap 18%, Floyd-Steinberg (-remap pattern:gray50).
+
+Options:
+  --photo              Force dot-gain Floyd-Steinberg pipeline (also for PDF/1-bit)
+  --dotpx              Rasterize PDF 1:1 @ 600 DPI monochrome (4808x6868 dot=px)
+  --gamma <val>        Shadow/dot-gain gamma (default: 2.3; lower=darker, higher=lighter)
+  --black-cap <pct>    Shadow ink cap via +level (default: 18%)
+  --white-clip <pct>   Highlight clip for pure white margins (default: 92%)
+  --clahe <geom>       CLAHE geometry (default: 15x15%+128+2)
+  --no-clahe           Disable CLAHE local shadow contrast
+  --out <path.png>     Save prepared 1-bit 600 DPI PNG without printing
+  --dry-run            Prepare without sending to CUPS
+  -d <printer>         Target CUPS printer (default: DCPJ4120DW)
+  -n <copies>          Number of copies
+  -o <opt=val>         Extra lp option (repeatable)
+  -h, --help           Show this help
 EOF
 }
 
@@ -24,6 +65,14 @@ while [[ $# -gt 0 ]]; do
     case "$1" in
         -h|--help) usage; exit 0 ;;
         --dotpx) DOTPX=1; shift ;;
+        --photo) FORCE_PHOTO=1; shift ;;
+        --gamma) GAMMA="$2"; shift 2 ;;
+        --black-cap) BLACK_CAP="$2"; shift 2 ;;
+        --white-clip) WHITE_CLIP="$2"; shift 2 ;;
+        --clahe) CLAHE="$2"; USE_CLAHE=1; shift 2 ;;
+        --no-clahe) USE_CLAHE=0; shift ;;
+        --out) OUT_PNG="$2"; DRY_RUN=1; shift 2 ;;
+        --dry-run) DRY_RUN=1; shift ;;
         -o) EXTRA_OPTS+=("-o" "$2"); shift 2 ;;
         -n) EXTRA_OPTS+=("-n" "$2"); shift 2 ;;
         -d) PRINTER="$2"; shift 2 ;;
@@ -36,7 +85,72 @@ if [[ ${#FILES[@]} -eq 0 ]]; then
     exit 1
 fi
 
-LP_BASE=(lp -d "$PRINTER" -o PageSize=A4 -o BRResolution=Best -o BRMonoColor=Mono -o BRBiDir=OFF -o print-scaling=none)
+LP_BASE=(
+    lp -d "$PRINTER"
+    -o PageSize=A4
+    -o BRResolution=Best
+    -o BRMonoColor=Mono
+    -o BRBiDir=OFF
+    -o BRDuplex=None
+    -o print-scaling=none
+)
+
+detect_im() {
+    if command -v magick >/dev/null 2>&1; then
+        echo "magick"
+    elif command -v convert >/dev/null 2>&1; then
+        echo "convert"
+    else
+        echo "fin-tisk: ImageMagick (magick/convert) not found" >&2
+        return 1
+    fi
+}
+
+is_ready_1bit() {
+    python3 - "$1" <<'PY'
+import sys
+from PIL import Image
+im = Image.open(sys.argv[1])
+w, h = im.size
+fits = (w <= 4808 and h <= 6868) or (w in (4960, 4961) and h == 7016)
+is_bilevel = (im.mode == "1")
+if not is_bilevel and im.mode in ("L", "P"):
+    cols = im.getcolors(maxcolors=3)
+    if cols is not None and len(cols) <= 2:
+        is_bilevel = True
+sys.exit(0 if (is_bilevel and fits) else 1)
+PY
+}
+
+prepare_photo_1bit() {
+    local src="$1" dst="$2"
+    local im_bin
+    im_bin="$(detect_im)"
+    local args=(
+        "$src"
+        -filter Lanczos -resize 4808x6868
+        -unsharp "$UNSHARP"
+        -colorspace Gray
+        -gamma "$GAMMA"
+    )
+    if [[ "$USE_CLAHE" -eq 1 ]]; then
+        if "$im_bin" -help 2>&1 | grep -qi -- '-clahe'; then
+            args+=(-clahe "$CLAHE")
+        else
+            # IM6 fallback (e.g. boxC) without -clahe: gentle local micro-contrast
+            args+=(-unsharp 0x8+0.6+0)
+        fi
+    fi
+    args+=(
+        -level "0%,${WHITE_CLIP}"
+        +level "${BLACK_CAP},100%"
+        -dither FloydSteinberg
+        -remap pattern:gray50
+        -define png:bit-depth=1
+        "$dst"
+    )
+    "$im_bin" "${args[@]}"
+}
 
 wrap_image_to_ps() {
     local src="$1" dst="$2"
@@ -51,7 +165,7 @@ im = Image.open(src).convert("1")
 canvas = Image.new("1", (W, H), 1)
 if im.size == (W, H):
     canvas = im
-elif im.size == (4960, 7016) or im.size == (4961, 7016):
+elif im.size in ((4960, 7016), (4961, 7016)):
     # Full A4 600 DPI sheet -> crop exact 9pt (75 dot) hardware printable area
     canvas = im.crop((75, 75, 75 + W, 75 + H))
 else:
@@ -85,17 +199,51 @@ for f in "${FILES[@]}"; do
     fi
     ext="${f##*.}"
     ext="${ext,,}"
-    if [[ "$ext" == "png" || "$ext" == "pbm" || "$ext" == "bmp" ]]; then
-        out_ps="$TMPDIR_WORK/$(basename "$f").ps"
-        wrap_image_to_ps "$f" "$out_ps"
-        "${LP_BASE[@]}" "${EXTRA_OPTS[@]}" "$out_ps"
-    elif [[ "$ext" == "pdf" && "$DOTPX" -eq 1 ]]; then
-        out_pbm="$TMPDIR_WORK/page"
-        pdftoppm -r 600 -mono -singlefile "$f" "$out_pbm"
-        out_ps="$TMPDIR_WORK/$(basename "$f").ps"
-        wrap_image_to_ps "${out_pbm}.pbm" "$out_ps"
-        "${LP_BASE[@]}" "${EXTRA_OPTS[@]}" "$out_ps"
-    else
-        "${LP_BASE[@]}" "${EXTRA_OPTS[@]}" "$f"
-    fi
+
+    case "$ext" in
+        png|pbm|bmp|jpg|jpeg|webp|tif|tiff)
+            ready_img="$f"
+            if [[ "$FORCE_PHOTO" -eq 1 ]] || ! is_ready_1bit "$f"; then
+                ready_img="$TMPDIR_WORK/$(basename "${f%.*}")_a4_600dpi_1bit.png"
+                prepare_photo_1bit "$f" "$ready_img"
+            fi
+            if [[ -n "$OUT_PNG" ]]; then
+                cp -f "$ready_img" "$OUT_PNG"
+                echo "fin-tisk: saved 1-bit 600 DPI master -> $OUT_PNG"
+                continue
+            fi
+            out_ps="$TMPDIR_WORK/$(basename "$f").ps"
+            wrap_image_to_ps "$ready_img" "$out_ps"
+            if [[ "$DRY_RUN" -eq 1 ]]; then
+                echo "fin-tisk: dry-run OK -> $out_ps ($(stat -c%s "$out_ps") B, printer=$PRINTER)"
+            else
+                "${LP_BASE[@]}" "${EXTRA_OPTS[@]}" "$out_ps"
+            fi
+            ;;
+        pdf)
+            if [[ "$FORCE_PHOTO" -eq 1 ]]; then
+                pdftoppm -r 600 -gray -singlefile "$f" "$TMPDIR_WORK/page"
+                ready_img="$TMPDIR_WORK/page_1bit.png"
+                prepare_photo_1bit "$TMPDIR_WORK/page.pgm" "$ready_img"
+                if [[ -n "$OUT_PNG" ]]; then
+                    cp -f "$ready_img" "$OUT_PNG"
+                    echo "fin-tisk: saved 1-bit 600 DPI master -> $OUT_PNG"
+                    continue
+                fi
+                out_ps="$TMPDIR_WORK/$(basename "$f").ps"
+                wrap_image_to_ps "$ready_img" "$out_ps"
+                [[ "$DRY_RUN" -eq 1 ]] && echo "fin-tisk: dry-run OK -> $out_ps" || "${LP_BASE[@]}" "${EXTRA_OPTS[@]}" "$out_ps"
+            elif [[ "$DOTPX" -eq 1 ]]; then
+                pdftoppm -r 600 -mono -singlefile "$f" "$TMPDIR_WORK/page"
+                out_ps="$TMPDIR_WORK/$(basename "$f").ps"
+                wrap_image_to_ps "$TMPDIR_WORK/page.pbm" "$out_ps"
+                [[ "$DRY_RUN" -eq 1 ]] && echo "fin-tisk: dry-run OK -> $out_ps" || "${LP_BASE[@]}" "${EXTRA_OPTS[@]}" "$out_ps"
+            else
+                [[ "$DRY_RUN" -eq 1 ]] && echo "fin-tisk: dry-run PDF -> $f (printer=$PRINTER)" || "${LP_BASE[@]}" "${EXTRA_OPTS[@]}" "$f"
+            fi
+            ;;
+        *)
+            [[ "$DRY_RUN" -eq 1 ]] && echo "fin-tisk: dry-run raw -> $f (printer=$PRINTER)" || "${LP_BASE[@]}" "${EXTRA_OPTS[@]}" "$f"
+            ;;
+    esac
 done
